@@ -1,4 +1,4 @@
-"""Ключевые слова темы, описание источника и извлечение доказательств из фрагментов документа."""
+"""Описание источника и извлечение доказательств: из каждого абзаца текста и из таблиц по изображению страницы."""
 from __future__ import annotations
 
 import asyncio
@@ -8,21 +8,11 @@ import time
 
 from . import db, prompts as P
 from .llm import CallCtx, LLMError, call_json
+from .pdf_ingest import page_png, pdf_path, split_document
 from .textnorm import norm_hard, norm_soft
 
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>,;]+[^\s\"<>,;.)])", re.I)
 PMID_RE = re.compile(r"PMID:?\s*(\d{6,9})", re.I)
-
-
-async def ensure_keywords(project: dict, ctx: CallCtx) -> list[str]:
-    if project.get("keywords"):
-        return project["keywords"]
-    res = await call_json("keywords", P.KEYWORDS_SYSTEM,
-                          P.keywords_prompt(project["title"], project.get("icd_codes") or []), P.KEYWORDS_SCHEMA, ctx)
-    kws = sorted({k.strip().lower() for k in res["keywords"] if len(k.strip()) > 2})
-    db.update("projects", project["id"], keywords=kws)
-    project["keywords"] = kws
-    return kws
 
 
 async def extract_biblio(doc: dict, ctx: CallCtx) -> dict:
@@ -81,32 +71,39 @@ def _store_cards(project_id: str, doc_id: str, chunk_id: str, claims: list[dict]
     return len(seen)
 
 
-async def extract_chunk(project: dict, doc: dict, chunk: dict, ctx: CallCtx) -> None:
-    db.upsert("chunks", dict(id=chunk["id"], doc_id=doc["id"], page_from=chunk["page_from"], page_to=chunk["page_to"],
+async def _extract_unit(project: dict, doc: dict, unit: dict, ctx: CallCtx) -> None:
+    """Один запрос: абзац текста или страница с таблицами (картинкой)."""
+    db.upsert("chunks", dict(id=unit["id"], doc_id=doc["id"], page_from=unit["page_from"], page_to=unit["page_to"],
                              status="running", error=None, n_claims=0, updated_at=time.time()))
-    pages = (doc["id"], chunk["page_from"], chunk["page_to"])
+    biblio = doc.get("biblio") or {}
     try:
-        res = await call_json("extract", P.EXTRACT_SYSTEM,
-                              P.extract_prompt(project["title"], doc.get("biblio") or {}, chunk["text"]),
-                              P.EXTRACT_SCHEMA, ctx)
+        if unit["kind"] == "table":
+            image = page_png(pdf_path(doc), unit["page_from"])
+            res = await call_json("table", P.TABLE_SYSTEM, P.table_prompt(project["title"], biblio, unit["page_from"]),
+                                  P.TABLE_SCHEMA, ctx, image=image)
+        else:
+            res = await call_json("extract", P.EXTRACT_SYSTEM, P.extract_prompt(project["title"], biblio, unit),
+                                  P.EXTRACT_SCHEMA, ctx)
     except LLMError as e:
-        db.update("chunks", chunk["id"], status="error", error=str(e), updated_at=time.time())
-        db.ex("UPDATE pages SET status='error', reason=? WHERE doc_id=? AND page_no BETWEEN ? AND ?",
-              [f"Ошибка обработки: {e}"[:300], *pages])
+        db.update("chunks", unit["id"], status="error", error=str(e), updated_at=time.time())
         return
     claims = res["claims"]
-    for c in claims:  # номер страницы вне фрагмента поправит проверка цитаты
-        if not chunk["page_from"] <= c["page"] <= chunk["page_to"]:
-            c["page"] = chunk["page_from"]
-    n = _store_cards(project["id"], doc["id"], chunk["id"], claims, ctx.run_id)
-    db.update("chunks", chunk["id"], status="done", n_claims=n, updated_at=time.time())
-    db.ex("UPDATE pages SET status='done', reason='' WHERE doc_id=? AND page_no BETWEEN ? AND ?", pages)
+    for c in claims:
+        if unit["kind"] == "table":
+            # адрес ячейки вместо дословной цитаты
+            c.update(quote=f"{c['table']}; {c['row']}; {c['column']}: {c['value']}", page=unit["page_from"])
+        elif not unit["page_from"] <= c["page"] <= unit["page_to"]:
+            c["page"] = unit["page_from"]  # точную страницу найдёт проверка цитаты
+    n = _store_cards(project["id"], doc["id"], unit["id"], claims, ctx.run_id)
+    db.update("chunks", unit["id"], status="done", n_claims=n, updated_at=time.time())
 
 
-async def extract_document(project: dict, doc: dict, chunks: list[dict], ctx: CallCtx,
-                           only_failed: bool = False) -> None:
+async def extract_document(project: dict, doc: dict, ctx: CallCtx, only_failed: bool = False) -> None:
+    """Все абзацы и страницы с таблицами документа."""
+    paragraphs, tables = split_document(doc)
+    units = paragraphs + tables
     # фрагменты прежнего разбиения и их нетронутые экспертом факты удаляются
-    current = {ch["id"] for ch in chunks}
+    current = {u["id"] for u in units}
     done = set()
     for old in db.q("SELECT id, status FROM chunks WHERE doc_id=?", [doc["id"]]):
         if old["id"] not in current:
@@ -114,5 +111,10 @@ async def extract_document(project: dict, doc: dict, chunks: list[dict], ctx: Ca
             db.ex("DELETE FROM chunks WHERE id=?", [old["id"]])
         elif old["status"] == "done":
             done.add(old["id"])
-    todo = [ch for ch in chunks if not (only_failed and ch["id"] in done)]
-    await asyncio.gather(*(extract_chunk(project, doc, ch, ctx) for ch in todo))
+    await asyncio.gather(*(_extract_unit(project, doc, u, ctx) for u in units
+                           if not (only_failed and u["id"] in done)))
+    # страница обработана, если ни один её абзац или таблица не упали
+    db.ex("UPDATE pages SET status='done', reason='' WHERE doc_id=? AND kind='body'", [doc["id"]])
+    for ch in db.q("SELECT page_from, page_to, error FROM chunks WHERE doc_id=? AND status='error'", [doc["id"]]):
+        db.ex("UPDATE pages SET status='error', reason=? WHERE doc_id=? AND page_no BETWEEN ? AND ?",
+              [f"Ошибка обработки: {ch['error']}"[:300], doc["id"], ch["page_from"], ch["page_to"]])

@@ -56,7 +56,6 @@ const RUN_STATE = {
 };
 const STAGE = {
   start: "Запуск",
-  keywords: "Ключевые слова",
   extract: "Извлечение фактов",
   verify: "Проверка фактов",
   classify: "Разделы КР",
@@ -91,6 +90,10 @@ const FACT_FIELDS = [
   ["dose", "Доза"],
   ["timing", "Сроки"],
   ["conditions", "Условия"],
+  ["table", "Таблица"],
+  ["row", "Строка таблицы"],
+  ["column", "Столбец таблицы"],
+  ["value", "Значение в таблице"],
   ["topic_relevance", "Связь с темой", (v) => RELEVANCE[v] || v],
   ["secondary_citation", "Пересказ чужой работы", (v) => (v ? "да" : "")],
 ];
@@ -540,7 +543,6 @@ function docRow(d) {
   const pagesTip = [
     pg.done != null && `обработано ${pg.done}`,
     pg.references && `литература ${pg.references}`,
-    pg.skipped && `пропущено ${pg.skipped}`,
     pg.no_text && `без текста ${pg.no_text}`,
     pg.error && `с ошибкой ${pg.error}`,
   ].filter(Boolean).join(", ");

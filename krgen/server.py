@@ -167,10 +167,10 @@ def documents(pid: str):
     pages: dict[str, dict] = {}
     for r in db.q("SELECT p.doc_id, p.kind, p.status, COUNT(*) n FROM pages p JOIN documents d ON d.id=p.doc_id "
                   "WHERE d.project_id=? GROUP BY p.doc_id, p.kind, p.status", [pid]):
-        c = pages.setdefault(r["doc_id"], dict(done=0, skipped=0, references=0, no_text=0, error=0))
+        c = pages.setdefault(r["doc_id"], dict(done=0, references=0, no_text=0, error=0))
         if r["status"] in ("done", "error"):
             c[r["status"]] += r["n"]
-        if r["kind"] in ("skipped", "references", "no_text"):
+        if r["kind"] in ("references", "no_text"):
             c[r["kind"]] += r["n"]
     out = []
     for d in db.q("SELECT id, filename, n_pages, status, status_detail, biblio, duplicate_of FROM documents "
@@ -178,7 +178,7 @@ def documents(pid: str):
         out.append(dict(id=d["id"], filename=d["filename"], n_pages=d["n_pages"], status=d["status"],
                         status_label=DOC_LABELS.get(d["status"], d["status"]), detail=d["status_detail"] or "",
                         facts=n_facts.get(d["id"], 0), duplicate_of=d["duplicate_of"],
-                        pages=pages.get(d["id"], dict(done=0, skipped=0, references=0, no_text=0, error=0)),
+                        pages=pages.get(d["id"], dict(done=0, references=0, no_text=0, error=0)),
                         biblio=_source(d)))
     return out
 
@@ -202,7 +202,8 @@ def page_png(doc_id: str, n: int, card: str | None = None):
     d = get("documents", doc_id)
     if not 1 <= n <= d["n_pages"]:
         raise HTTPException(404)
-    quote = db.effective(get("cards", card)).get("quote") if card else None
+    c = db.effective(get("cards", card)) if card else {}
+    quote = c.get("value") if c.get("table") else c.get("quote")  # у факта из таблицы подсвечивается значение
     return Response(render_page_png(_pdf_path(d), n, quote), media_type="image/png")
 
 
@@ -248,6 +249,7 @@ def _fact_out(r: dict) -> dict:
     return dict(
         id=r["id"], statement=c.get("statement_ru") or "", quote=c.get("quote") or "", page=_page(r, c),
         section=c.get("kr_section"), **{k: c.get(k) for k in P.CLAIM_PROPS if k not in ("statement_ru", "quote", "page")},
+        **{k: c.get(k) for k in ("table", "row", "column", "value")},
         expert_comment=c.get("expert_comment") or "", status=r["status"], user_status=r["user_status"],
         doc_id=r["doc_id"], source=_source(doc), checks=fact_checks(v),
         judge=dict(issues=judge.get("issues") or []) if judge.get("entailment") else None,

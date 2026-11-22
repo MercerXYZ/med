@@ -38,7 +38,7 @@ def create_project(title: str, age_category: str, icd_codes: list[str], develope
     if age_category not in O.AGE_CATEGORIES:
         raise ValueError("Возрастная группа: " + " | ".join(O.AGE_CATEGORIES))
     row = dict(id=project_id or "prj_" + uuid.uuid4().hex[:8], title=title, age_category=age_category,
-               icd_codes=icd_codes, developer_org=developer_org, keywords=None, created_at=time.time(), meta={})
+               icd_codes=icd_codes, developer_org=developer_org, created_at=time.time(), meta={})
     db.upsert("projects", row)
     return row
 

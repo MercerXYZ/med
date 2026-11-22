@@ -28,16 +28,14 @@ class Settings:
     model: str = os.environ.get("KRGEN_MODEL", "claude-haiku-5-5")
     effort: str = os.environ.get("KRGEN_EFFORT", "low")  # low | medium | high
     cli_path: str | None = field(default_factory=_default_cli)
-    concurrency: int = int(os.environ.get("KRGEN_CONCURRENCY", "4"))
+    concurrency: int = int(os.environ.get("KRGEN_CONCURRENCY", "6"))
     max_retries: int = 2
     call_timeout_s: int = 240
     use_cache: bool = True
 
-    # разбиение документов
-    chunk_chars: int = 9000      # примерно 2 страницы статьи на запрос
-    chunk_max_pages: int = 3
-    max_pages_per_doc: int = 60  # у длинных документов берутся самые релевантные страницы
-    min_page_chars: int = 80     # меньше — страница без текстового слоя
+    # разбиение документов: один запрос — один абзац; страница с таблицей — картинкой
+    min_page_chars: int = 80        # меньше — страница без текстового слоя
+    min_paragraph_chars: int = 100  # короче — заголовок или подпись, не абзац
 
     # проверка цитат: сходство в процентах
     quote_fuzzy_threshold: float = 90.0

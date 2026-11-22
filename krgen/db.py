@@ -17,7 +17,7 @@ _CONN: sqlite3.Connection | None = None
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects(
   id TEXT PRIMARY KEY, title TEXT, age_category TEXT, icd_codes TEXT,
-  developer_org TEXT, keywords TEXT, created_at REAL, meta TEXT);
+  developer_org TEXT, created_at REAL, meta TEXT);
 
 CREATE TABLE IF NOT EXISTS documents(
   id TEXT PRIMARY KEY, project_id TEXT, sha256 TEXT, filename TEXT, path TEXT,
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS documents(
   duplicate_of TEXT, created_at REAL, updated_at REAL);
 
 CREATE TABLE IF NOT EXISTS pages(
-  doc_id TEXT, page_no INTEGER, chars INTEGER, kind TEXT, relevance REAL,
+  doc_id TEXT, page_no INTEGER, chars INTEGER, kind TEXT,
   status TEXT, reason TEXT, text TEXT,
   PRIMARY KEY(doc_id, page_no));
 
@@ -75,7 +75,7 @@ CREATE INDEX IF NOT EXISTS ix_cards_chunk ON cards(chunk_id);
 CREATE INDEX IF NOT EXISTS ix_llm_run ON llm_calls(run_id);
 """
 
-JSON_COLS = {"icd_codes", "keywords", "meta", "biblio", "auto", "override", "pending_auto", "verification",
+JSON_COLS = {"icd_codes", "meta", "biblio", "auto", "override", "pending_auto", "verification",
              "card_ids", "evidence_ids", "review_flags", "before", "after", "config", "progress", "log",
              "side_a", "side_b"}
 

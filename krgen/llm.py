@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -37,8 +38,9 @@ def _semaphore() -> asyncio.Semaphore:
     return _sem
 
 
-def _cache_key(purpose: str, system: str, prompt: str, schema: dict) -> str:
-    raw = json.dumps([SETTINGS.model, SETTINGS.effort, purpose, system, prompt, schema], ensure_ascii=False,
+def _cache_key(purpose: str, system: str, prompt: str, schema: dict, image: bytes | None) -> str:
+    picture = hashlib.sha256(image).hexdigest() if image else ""
+    raw = json.dumps([SETTINGS.model, SETTINGS.effort, purpose, system, prompt, schema, picture], ensure_ascii=False,
                      sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -60,7 +62,18 @@ def _validate(data, schema: dict) -> str | None:
     return f"ответ не соответствует схеме: {err.message[:200]}" if err else None
 
 
-async def _sdk_call(system: str, prompt: str, schema: dict):
+def _with_image(prompt: str, image: bytes):
+    """Сообщение с картинкой: режим потокового ввода SDK."""
+    async def messages():
+        yield {"type": "user", "parent_tool_use_id": None, "session_id": "default", "message": {
+            "role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": base64.b64encode(image).decode()}},
+                {"type": "text", "text": prompt}]}}
+    return messages()
+
+
+async def _sdk_call(system: str, prompt: str, schema: dict, image: bytes | None):
     from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
 
     # без ключа API: CLI работает по подписке
@@ -69,7 +82,7 @@ async def _sdk_call(system: str, prompt: str, schema: dict):
                               cli_path=SETTINGS.cli_path, effort=SETTINGS.effort,
                               output_format={"type": "json_schema", "schema": schema})
     result = None
-    async for msg in query(prompt=prompt, options=opts):
+    async for msg in query(prompt=_with_image(prompt, image) if image else prompt, options=opts):
         if isinstance(msg, ResultMessage):
             result = msg
     if result is None:
@@ -84,8 +97,10 @@ async def _sdk_call(system: str, prompt: str, schema: dict):
     return result.structured_output, usage, result.total_cost_usd
 
 
-async def call_json(purpose: str, system: str, prompt: str, schema: dict, ctx: CallCtx) -> dict:
-    key = _cache_key(purpose, system, prompt, schema)
+async def call_json(purpose: str, system: str, prompt: str, schema: dict, ctx: CallCtx,
+                    image: bytes | None = None) -> dict:
+    """Ответ модели строго по схеме; image — PNG страницы, если модель должна её видеть."""
+    key = _cache_key(purpose, system, prompt, schema, image)
     cache_file = CACHE_DIR / f"{key}.json"
     if SETTINGS.use_cache and cache_file.exists():
         _log(ctx, purpose, key, True)
@@ -96,7 +111,7 @@ async def call_json(purpose: str, system: str, prompt: str, schema: dict, ctx: C
         for attempt in range(1, SETTINGS.max_retries + 2):
             t0 = time.time()
             try:
-                data, usage, cost = await asyncio.wait_for(_sdk_call(system, prompt, schema),
+                data, usage, cost = await asyncio.wait_for(_sdk_call(system, prompt, schema, image),
                                                            timeout=SETTINGS.call_timeout_s)
                 error = _validate(data, schema)
             except asyncio.TimeoutError:

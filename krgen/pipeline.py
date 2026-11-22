@@ -10,15 +10,14 @@ import uuid
 from . import db
 from .classify import classify_project
 from .config import SETTINGS
-from .extract import ensure_keywords, extract_biblio, extract_document
+from .extract import extract_biblio, extract_document
 from .groups import group_project
 from .llm import CallCtx, LLMError
-from .pdf_ingest import make_chunks, plan_pages, score_pages
 from .resolve import resolve_project
 from .synth import build_kr
 from .verify import verify_cards
 
-STAGES = ["keywords", "extract", "verify", "classify", "group", "resolve", "kr"]
+STAGES = ["extract", "verify", "classify", "group", "resolve", "kr"]
 _tasks: set[asyncio.Task] = set()  # ссылки на фоновые прогоны, чтобы их не собрал сборщик мусора
 
 
@@ -52,12 +51,12 @@ def find_duplicate(project_id: str, doc: dict) -> dict | None:
 def doc_status(doc_id: str) -> tuple[str, str]:
     ch = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) n FROM chunks WHERE doc_id=? GROUP BY status",
                                              [doc_id])}
-    skipped = db.q1("SELECT COUNT(*) n FROM pages WHERE doc_id=? AND kind IN ('skipped', 'no_text')", [doc_id])["n"]
+    skipped = db.q1("SELECT COUNT(*) n FROM pages WHERE doc_id=? AND kind='no_text'", [doc_id])["n"]
     n_cards = db.q1("SELECT COUNT(*) n FROM cards WHERE doc_id=?", [doc_id])["n"]
     total, err = sum(ch.values()), ch.get("error", 0)
     detail = f"фрагментов {ch.get('done', 0)}/{total}, фактов {n_cards}"
     if skipped:
-        detail += f", пропущено {skipped} стр."
+        detail += f", без текстового слоя {skipped} стр."
     if err:
         e = db.q1("SELECT error FROM chunks WHERE doc_id=? AND status='error'", [doc_id])["error"]
         detail += f", ошибки в {err} фрагм.: {e[:160]}"
@@ -93,9 +92,7 @@ async def _extract(project: dict, run_id: str, ctx: CallCtx, doc_ids, only_faile
                           status_detail=f"Та же публикация, что {dup['filename']}")
                 msg = "дубликат"
             else:
-                score_pages(doc["id"], project.get("keywords") or [])
-                chunks = make_chunks(doc["id"], plan_pages(doc["id"]))
-                await extract_document(project, doc, chunks, ctx, only_failed=only_failed)
+                await extract_document(project, doc, ctx, only_failed=only_failed)
                 st, msg = doc_status(doc["id"])
                 db.update("documents", doc["id"], status=st, status_detail=msg, updated_at=time.time())
         except Exception as e:  # noqa: BLE001 — сбой одного документа не роняет прогон
@@ -147,12 +144,6 @@ async def run_project(project_id: str, doc_ids: list[str] | None = None, only_fa
     ctx = CallCtx(project_id=project_id, run_id=run_id)
     errors = []
     try:
-        if "keywords" in stages:
-            _progress(run_id, "keywords", "Ключевые слова темы")
-            try:
-                await ensure_keywords(project, ctx)
-            except LLMError as e:
-                errors.append(f"Ключевые слова: {e}")
         if "extract" in stages:
             await _extract(project, run_id, ctx, doc_ids, only_failed, errors)
         if "verify" in stages:

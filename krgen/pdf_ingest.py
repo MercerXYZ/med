@@ -1,10 +1,11 @@
-"""Загрузка PDF: текст по страницам, дубликаты, разметка страниц, подсветка цитаты."""
+"""Загрузка PDF: текст по страницам, дубликаты, разметка страниц, абзацы и таблицы, подсветка цитаты."""
 from __future__ import annotations
 
 import hashlib
 import re
 import shutil
 import time
+from collections import Counter
 from pathlib import Path
 
 import pymupdf
@@ -103,7 +104,7 @@ def add_document(project_id: str, src: Path, original_name: str | None = None) -
             # литература начинается посреди страницы: текст до заголовка — тело
             in_refs = True
             text = text[: m.start()]
-        db.upsert("pages", dict(doc_id=doc_id, page_no=i, chars=chars, kind=kind, relevance=0.0,
+        db.upsert("pages", dict(doc_id=doc_id, page_no=i, chars=chars, kind=kind,
                                 status="pending", reason=reason, text=text), key=("doc_id", "page_no"))
     if row["status"] != "duplicate":
         body = db.q1("SELECT COUNT(*) n FROM pages WHERE doc_id=? AND kind='body'", [doc_id])["n"]
@@ -114,63 +115,85 @@ def add_document(project_id: str, src: Path, original_name: str | None = None) -
     return row
 
 
-def score_pages(doc_id: str, keywords: list[str]) -> None:
-    """Релевантность страницы — число вхождений ключевых слов."""
-    kws = [norm_soft(k) for k in keywords if k.strip()]
-    for p in db.q("SELECT page_no, text FROM pages WHERE doc_id=? AND kind IN ('body','skipped')", [doc_id]):
-        t = norm_soft(p["text"])
-        s = sum(t.count(k) for k in kws)
-        db.ex("UPDATE pages SET relevance=? WHERE doc_id=? AND page_no=?", [s, doc_id, p["page_no"]])
+TABLE_CAPTION = re.compile(r"^\s*(table|tab\.|таблица)\s*\d+", re.I)
+SENTENCE_END = (".", "!", "?", ":", ";", ")", "»", '"', "”")
 
 
-def plan_pages(doc_id: str) -> list[int]:
-    """Страницы в пределах бюджета: короткий документ целиком, у длинного — самые релевантные."""
-    db.ex("UPDATE pages SET kind='body', status=CASE WHEN status='skipped' THEN 'pending' ELSE status END, "
-          "reason='' WHERE doc_id=? AND kind='skipped'", [doc_id])
-    pages = db.q("SELECT page_no, relevance FROM pages WHERE doc_id=? AND kind='body' ORDER BY page_no",
-                 [doc_id])
-    budget = SETTINGS.max_pages_per_doc
-    if len(pages) <= budget:
-        return [p["page_no"] for p in pages]
-    ranked = sorted((p for p in pages if p["relevance"] > 0), key=lambda p: -p["relevance"])
-    no_keywords = not ranked
-    if no_keywords:
-        # нет ключевых слов (сбой этапа) — первые N страниц
-        ranked = pages[:budget]
-    chosen = sorted(p["page_no"] for p in ranked[:budget])
-    for p in pages:
-        if p["page_no"] in chosen:
+def pdf_path(doc: dict) -> Path:
+    return UPLOADS_DIR / doc["project_id"] / f"{doc['id']}.pdf"
+
+
+def _clean(text: str) -> str:
+    text = re.sub(r"(\w)-\n(?=[a-zа-яё])", r"\1", text.strip())  # перенос слова
+    return re.sub(r"\s*\n\s*", " ", text)
+
+
+def _is_table_cells(text: str) -> bool:
+    # ячейки таблицы: несколько коротких строк («70.9 ± 14.8», «Mean ± sd») или почти одни цифры;
+    # в некоторых PDF каждое слово — отдельная строка, там короткие строки ничего не значат
+    lines = [l for l in text.split("\n") if l.strip()]
+    digits = sum(c.isdigit() for c in text) / max(1, len(text.strip()))
+    one_word_lines = len(text.split()) < 1.5 * len(lines)
+    short = len(lines) >= 2 and sum(map(len, lines)) / len(lines) < 25
+    return digits > 0.3 or (short and not one_word_lines)
+
+
+def split_document(doc: dict) -> tuple[list[dict], list[dict]]:
+    """Документ → абзацы текста и страницы с таблицами (их модель смотрит картинкой).
+    Абзац — текстовый блок PDF; блок без точки в конце продолжается в следующем (колонка, страница)."""
+    kinds = {p["page_no"]: p["kind"] for p in db.q("SELECT page_no, kind FROM pages WHERE doc_id=?", [doc["id"]])}
+    pdf = pymupdf.open(pdf_path(doc))
+    pages = []
+    for page in pdf:
+        if kinds.get(page.number + 1) != "body":
+            pages.append(None)
             continue
-        reason = (f"Ключевые слова темы недоступны — взяты первые {budget} стр., эта вне бюджета" if no_keywords
-                  else "Нет ключевых слов темы — вне бюджета длинного документа" if p["relevance"] == 0
-                  else f"Вне бюджета {budget} стр. на документ (релевантность {p['relevance']:.0f})")
-        db.ex("UPDATE pages SET kind='skipped', status='skipped', reason=? WHERE doc_id=? AND page_no=?",
-              [reason, doc_id, p["page_no"]])
-    return chosen
+        boxes = [pymupdf.Rect(t.bbox) for t in page.find_tables().tables]
+        blocks = [(pymupdf.Rect(b[:4]), b[4]) for b in page.get_text("blocks") if b[6] == 0 and b[4].strip()]
+        pages.append((boxes, blocks))
+
+    # колонтитулы: тот же текст (без цифр) на нескольких страницах
+    key = lambda t: re.sub(r"[\d\s]+", "", t.lower())  # noqa: E731
+    seen = Counter(key(t) for p in pages if p for _, t in p[1] if len(t) < 200)
+    headers = {k for k, n in seen.items() if n >= 2}
+
+    paragraphs, tables, cur = [], [], None
+    for no, p in enumerate(pages, start=1):
+        if p is None:
+            cur = None  # не продолжаем абзац через пропущенную страницу
+            continue
+        boxes, blocks = p
+        has_table = bool(boxes)
+        for rect, text in blocks:
+            if REF_HEADING.search(text):
+                break  # дальше на странице список литературы
+            if TABLE_CAPTION.match(text):
+                has_table = True
+                continue
+            if key(text) in headers or any(rect.intersects(b) for b in boxes) or _is_table_cells(text):
+                continue
+            text = _clean(text)
+            if cur and not cur["text"].endswith(SENTENCE_END):
+                marker = f"\n[[PAGE {no}]]\n" if no != cur["page_to"] else " "
+                cur.update(text=cur["text"] + marker + text, page_to=no)
+            else:
+                cur = dict(page_from=no, page_to=no, text=text)
+                paragraphs.append(cur)
+        if has_table:
+            tables.append(dict(id=f"{doc['id']}_t{no}", page_from=no, page_to=no, kind="table"))
+
+    out, prev = [], ""
+    for p in paragraphs:
+        if len(p["text"]) >= SETTINGS.min_paragraph_chars:
+            n = sum(1 for o in out if o["page_from"] == p["page_from"]) + 1
+            out.append(dict(p, id=f"{doc['id']}_p{p['page_from']}_{n}", kind="text", prev=prev[-500:],
+                            text=f"[[PAGE {p['page_from']}]]\n" + p["text"]))
+        prev = p["text"]
+    return out, tables
 
 
-def make_chunks(doc_id: str, page_nos: list[int]) -> list[dict]:
-    """Соседние страницы → фрагменты с маркерами [[PAGE N]]."""
-    texts = {p["page_no"]: p["text"] for p in
-             db.q("SELECT page_no, text FROM pages WHERE doc_id=?", [doc_id])}
-    chunks, cur, size = [], [], 0
-    for n in page_nos:
-        t = texts[n]
-        contiguous = not cur or cur[-1] == n - 1
-        if cur and (not contiguous or size + len(t) > SETTINGS.chunk_chars
-                    or len(cur) >= SETTINGS.chunk_max_pages):
-            chunks.append(cur)
-            cur, size = [], 0
-        cur.append(n)
-        size += len(t)
-    if cur:
-        chunks.append(cur)
-    out = []
-    for pg in chunks:
-        cid = f"{doc_id}_p{pg[0]}-{pg[-1]}"
-        text = "\n".join(f"[[PAGE {n}]]\n{texts[n]}" for n in pg)
-        out.append(dict(id=cid, doc_id=doc_id, page_from=pg[0], page_to=pg[-1], text=text))
-    return out
+def page_png(path: Path | str, page_no: int, zoom: float = 2.0) -> bytes:
+    return pymupdf.open(path)[page_no - 1].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom)).tobytes("png")
 
 
 def locate_quote_rects(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
@@ -205,8 +228,8 @@ def locate_quote_rects(page: pymupdf.Page, quote: str) -> list[pymupdf.Rect]:
     return rects
 
 
-def render_page_png(pdf_path: str, page_no: int, quote: str | None = None, zoom: float = 1.6) -> bytes:
-    pdf = pymupdf.open(pdf_path)
+def render_page_png(path: Path | str, page_no: int, quote: str | None = None, zoom: float = 1.6) -> bytes:
+    pdf = pymupdf.open(path)
     page = pdf[page_no - 1]
     if quote:
         for r in locate_quote_rects(page, quote):

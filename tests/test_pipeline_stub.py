@@ -62,7 +62,8 @@ CLAIMS = {
 SPEC = {c[4]: c for cs in CLAIMS.values() for c in cs}
 FIRST: dict[str, str] = {}      # начало первой страницы → роль документа
 GROUP_KEY: dict[str, tuple] = {}  # формулировка группы → (вмешательство, направление, возраст)
-STATE = {"delay": 0.0, "calls": 0}
+STATE = {"delay": 0.0, "calls": 0, "table_claim": False}
+FIRST_PARAGRAPH: dict[str, str] = {}  # id документа → текст его первого абзаца
 
 
 def _json_after(prompt: str, marker: str):
@@ -76,10 +77,6 @@ def _role_by_title(prompt: str) -> str | None:
     return None
 
 
-def a_keywords(prompt):
-    return {"keywords": ["fracture", "radius", "antibiotic", "перелом", "лучевая кость", "иммобилизация"]}
-
-
 def a_biblio(prompt):
     role = next((r for snip, r in FIRST.items() if snip in prompt), "A")
     title, year, design = TITLES[role]
@@ -87,19 +84,31 @@ def a_biblio(prompt):
                 pmid="", study_design=design, sample_size=0, population="взрослые пациенты")
 
 
+def _docs_of(role: str) -> list[dict]:
+    return db.q("SELECT * FROM documents WHERE json_extract(biblio, '$.title')=?", [TITLES[role][0]])
+
+
+def _first_paragraph(doc: dict) -> str:
+    from krgen.pdf_ingest import split_document
+    if doc["id"] not in FIRST_PARAGRAPH:
+        FIRST_PARAGRAPH[doc["id"]] = split_document(doc)[0][0]["text"]
+    return FIRST_PARAGRAPH[doc["id"]]
+
+
 def a_extract(prompt):
+    """Все факты документа — в ответе на его первый абзац; цитаты — строки страниц документа."""
     role = _role_by_title(prompt)
-    text = re.search(r"<<<\n(.*)\n>>>", prompt, re.S).group(1)
-    if role is None or not text.startswith("[[PAGE 1]]"):
+    text = prompt.split("АБЗАЦ (маркеры [[PAGE N]] — номера страниц PDF):\n<<<\n", 1)[1][:-4]
+    docs = [d for d in _docs_of(role) if _first_paragraph(d) == text] if role else []
+    if not docs:
         return {"claims": []}
-    parts = re.split(r"\[\[PAGE (\d+)\]\]\n", text)
     cands, seen = [], set()
-    for page, ptext in zip(parts[1::2], parts[2::2]):
-        for line in ptext.split("\n"):
-            s = line.strip()
-            if len(s) >= 45 and not re.search(r"\d", s) and s not in seen:
-                seen.add(s)
-                cands.append((int(page), s))
+    for pg in db.q("SELECT page_no, text FROM pages WHERE doc_id=? ORDER BY page_no", [docs[0]["id"]]):
+        for line in pg["text"].split("\n"):
+            line = line.strip()
+            if len(line) >= 45 and not re.search(r"\d", line) and line not in seen:
+                seen.add(line)
+                cands.append((pg["page_no"], line))
     claims = []
     for k, (sec, subj, neg, age, stmt, _) in enumerate(CLAIMS[role]):
         page, quote = cands[(2 * k) % len(cands)]
@@ -112,10 +121,28 @@ def a_extract(prompt):
     return {"claims": claims}
 
 
+TABLE_STATEMENT = "В таблице приведено значение показателя у взрослых пациентов"
+
+
+def a_table(prompt):
+    """Факт из таблицы, если включено: значение и подпись строки берутся из текста страницы."""
+    role = _role_by_title(prompt)
+    if not (STATE["table_claim"] and role):
+        return {"claims": []}
+    page = int(re.search(r"Страница (\d+) PDF", prompt).group(1))
+    text = db.q1("SELECT text FROM pages WHERE doc_id=? AND page_no=?", [_docs_of(role)[0]["id"], page])["text"]
+    value = re.search(r"\d+(?:\.\d+)?", text).group(0)
+    label = next(w for w in text.split() if len(w) > 5 and w.isalpha())
+    return {"claims": [dict(table="Table 1", row=label, column="", value=value, statement_ru=TABLE_STATEMENT,
+                            subject=label, predicate="равно", object=value, negation=False,
+                            population="взрослые пациенты", age_group="adults", conditions="", dose="", timing="",
+                            topic_relevance="direct", secondary_citation=False)]}
+
+
 def a_judge(prompt):
     out = []
     for it in _json_after(prompt, "Проверь доказательства:\n"):
-        verdict = SPEC[it["statement_ru"]][5]
+        verdict = SPEC[it["statement_ru"]][5] if it["statement_ru"] in SPEC else "supported"
         out.append(dict(card_id=it["card_id"], entailment=verdict, numbers_ok=True, negation_ok=True,
                         population_ok=True, issues=[] if verdict == "supported" else ["Формулировка шире цитаты"]))
     return {"results": out}
@@ -192,13 +219,15 @@ def a_narrative(prompt):
     return {"paragraphs": paras}
 
 
-ANSWERS = dict(keywords=a_keywords, biblio=a_biblio, extract=a_extract, judge=a_judge, classify=a_classify, group=a_group,
+ANSWERS = dict(biblio=a_biblio, extract=a_extract, table=a_table, judge=a_judge, classify=a_classify, group=a_group,
                group_merge=a_group_merge, synth=a_synth, narrative=a_narrative)
 
 
-async def fake_call_json(purpose, system, prompt, schema, ctx):
+async def fake_call_json(purpose, system, prompt, schema, ctx, image=None):
     if STATE["delay"]:
         await asyncio.sleep(STATE["delay"])
+    if purpose in ("table", "judge") and image is not None:
+        STATE["images"] = STATE.get("images", 0) + 1
     res = ANSWERS[purpose](prompt)
     err = llm._validate(res, schema)
     if err:
@@ -449,7 +478,7 @@ def part_api(pid: str) -> None:
         up = r.json()
         check("POST upload", r.status_code == 200 and up[0]["id"] and up[0]["status"] == "queued"
               and up[1]["status"] == "error", up)
-        db.upsert("documents", dict(id="doc_nofile", project_id=pid2, filename="nofile.pdf", n_pages=1, status="done",
+        db.upsert("documents", dict(id="doc_nofile", project_id=pid2, filename="nofile.pdf", n_pages=1, status="duplicate",
                                     biblio={}, created_at=time.time()))
 
         r = c.get(f"/api/projects/{pid}/documents")
@@ -675,6 +704,30 @@ def part_regressions(pid: str) -> None:
               and any(it["id"] == t2 for it in kr_items(export.kr_model(pid))))
 
 
+def part_tables() -> None:
+    """Таблица уходит модели картинкой, факт из таблицы проверяется по странице и рецензентом по изображению."""
+    from krgen import pipeline, projects
+    from krgen.pdf_ingest import add_document, split_document
+    pid = projects.create_project("Переломы дистального отдела костей предплечья", "adults", ["S52.5"], "")["id"]
+    doc = add_document(pid, PDFS[0])
+    FIRST[db.q1("SELECT text FROM pages WHERE doc_id=? AND page_no=1", [doc["id"]])["text"][:150]] = "A"
+    paragraphs, tables = split_document(db.q1("SELECT * FROM documents WHERE id=?", [doc["id"]]))
+    check("документ делится на абзацы, таблицы отдельно", len(paragraphs) > 5 and tables
+          and all(p["kind"] == "text" and len(p["text"]) >= SETTINGS.min_paragraph_chars for p in paragraphs),
+          (len(paragraphs), tables))
+    STATE["table_claim"], STATE["images"] = True, 0
+    try:
+        asyncio.run(pipeline.run_project(pid, stages=["extract", "verify"]))
+    finally:
+        STATE["table_claim"] = False
+    rows = [r for r in db.q("SELECT * FROM cards WHERE project_id=?", [pid]) if db.effective(r).get("table")]
+    c = db.effective(rows[0]) if rows else {}
+    check("факт из таблицы извлечён по изображению страницы", rows and c["quote"].startswith("Table 1;")
+          and STATE["images"] >= 2, (len(rows), STATE["images"]))
+    check("факт из таблицы проверен: значение на странице, рецензент согласен",
+          rows and rows[0]["status"] == "verified", rows and rows[0]["verification"]["issues"])
+
+
 def no_disclaimers() -> None:
     files = list((ROOT / "krgen").rglob("*.py")) + list((ROOT / "krgen" / "static").glob("*.*"))
     files += [f for d in ("gold", "experiments") for f in (ROOT / d).glob("*.json")]
@@ -721,6 +774,7 @@ def main() -> int:
         part_api(pid)
         part_regressions(pid)
         part_sections(pid)
+        part_tables()
         no_disclaimers()
     except Exception:  # noqa: BLE001 — падение теста тоже результат
         import traceback
