@@ -100,7 +100,7 @@ async def _extract_unit(project: dict, doc: dict, unit: dict, ctx: CallCtx) -> N
 
 async def extract_document(project: dict, doc: dict, ctx: CallCtx, only_failed: bool = False) -> None:
     """Все абзацы и страницы с таблицами документа."""
-    paragraphs, tables = split_document(doc)
+    paragraphs, tables = await asyncio.to_thread(split_document, doc)  # книга — минуты, сайт не должен ждать
     units = paragraphs + tables
     # фрагменты прежнего разбиения и их нетронутые экспертом факты удаляются
     current = {u["id"] for u in units}
