@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 
-from . import db, ontology as O, prompts as P
+from . import db, prompts as P
 from .groups import group_statement, live_facts
 from .resolve import DECISIONS, decide
 from .verify import recheck
@@ -32,11 +32,11 @@ def create_project(title: str, age_category: str, icd_codes: list[str], develope
         raise ValueError("Тема — не короче 5 символов")
     if not icd_codes:
         raise ValueError("Укажите хотя бы один код МКБ-10")
-    bad = [c for c in icd_codes if not re.match(O.ICD_PATTERN, c)]
+    bad = [c for c in icd_codes if not re.match(P.ICD_PATTERN, c)]
     if bad:
         raise ValueError(f"Некорректные коды МКБ-10: {', '.join(bad)}")
-    if age_category not in O.AGE_CATEGORIES:
-        raise ValueError("Возрастная группа: " + " | ".join(O.AGE_CATEGORIES))
+    if age_category not in P.AGE_CATEGORIES:
+        raise ValueError("Возрастная группа: " + " | ".join(P.AGE_CATEGORIES))
     row = dict(id=project_id or "prj_" + uuid.uuid4().hex[:8], title=title, age_category=age_category,
                icd_codes=icd_codes, developer_org=developer_org, created_at=time.time(), meta={})
     db.upsert("projects", row)
@@ -45,12 +45,11 @@ def create_project(title: str, age_category: str, icd_codes: list[str], develope
 
 # ---------------------------------------------------------------- факты ---
 
-CARD_EDITABLE = {*P.CLAIM_PROPS, "kr_section", "expert_comment"}
+CARD_EDITABLE = {*P.CLAIM_PROPS, "expert_comment"}
 
 
 def _check_card(fields: dict) -> None:
-    props = {**P.CLAIM_PROPS, "kr_section": {"type": "string", "enum": [*O.SECTIONS_ENUM, P.UNASSIGNED]},
-             "expert_comment": {"type": "string"}}
+    props = {**P.CLAIM_PROPS, "expert_comment": {"type": "string"}}
     for k, v in fields.items():
         spec = props[k]
         if spec["type"] == "integer" and (isinstance(v, bool) or not isinstance(v, int) or v < 1):
@@ -71,6 +70,8 @@ def edit_card(card_id: str, fields: dict, comment: str = "") -> None:
     _check_card(fields)
     before = {k: db.effective(row).get(k) for k in fields}
     db.update("cards", card_id, override={**(row["override"] or {}), **fields}, updated_at=time.time())
+    if "kr_section" in fields:
+        db.update("cards", card_id, section_check=None)  # раздел выбрал эксперт
     db.log_edit(row["project_id"], "card", card_id, "edit", before, fields, comment)
     recheck(get("cards", card_id))  # правка числа или цитаты сразу пересчитывает проверки
 

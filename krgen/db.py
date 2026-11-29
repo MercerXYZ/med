@@ -33,10 +33,11 @@ CREATE TABLE IF NOT EXISTS chunks(
   id TEXT PRIMARY KEY, doc_id TEXT, page_from INTEGER, page_to INTEGER,
   status TEXT, error TEXT, n_claims INTEGER, updated_at REAL);
 
--- факт (evidence_unit онтологии); section — раздел КР от этапа classify
+-- факт (evidence_unit онтологии); раздел КР — в auto.kr_section,
+-- section_check — другой раздел, предложенный проверкой («глава спорная»), и причина
 CREATE TABLE IF NOT EXISTS cards(
   id TEXT PRIMARY KEY, project_id TEXT, doc_id TEXT, chunk_id TEXT,
-  auto TEXT, override TEXT, pending_auto TEXT, section TEXT,
+  auto TEXT, override TEXT, pending_auto TEXT, section_check TEXT,
   verification TEXT, status TEXT, user_status TEXT,
   run_id TEXT, created_at REAL, updated_at REAL);
 
@@ -77,7 +78,7 @@ CREATE INDEX IF NOT EXISTS ix_llm_run ON llm_calls(run_id);
 
 JSON_COLS = {"icd_codes", "meta", "biblio", "auto", "override", "pending_auto", "verification",
              "card_ids", "evidence_ids", "review_flags", "before", "after", "config", "progress", "log",
-             "side_a", "side_b"}
+             "side_a", "side_b", "section_check"}
 
 
 def conn() -> sqlite3.Connection:
@@ -155,9 +156,5 @@ def log_edit(project_id: str, entity: str, entity_id: str, action: str,
 
 
 def effective(row: dict) -> dict:
-    """Итоговое содержимое: ответ модели, раздел от классификации, правки эксперта."""
-    out = dict(row.get("auto") or {})
-    if row.get("section"):
-        out["kr_section"] = row["section"]
-    out.update(row.get("override") or {})
-    return out
+    """Итоговое содержимое: ответ модели с правками эксперта."""
+    return {**(row.get("auto") or {}), **(row.get("override") or {})}

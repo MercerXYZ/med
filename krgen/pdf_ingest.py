@@ -116,6 +116,11 @@ def add_document(project_id: str, src: Path, original_name: str | None = None) -
 
 
 TABLE_CAPTION = re.compile(r"^\s*(table|tab\.|таблица)\s*\d+", re.I)
+FIGURE_CAPTION = re.compile(r"^\s*(fig\.|figure|рис\.|рисунок)\s*\d+", re.I)
+KNOWN_HEADING = re.compile(
+    r"^(\d+(\.\d+)*\.?\s+)?(abstract|summary|introduction|background|(materials?|patients|subjects) and methods|"
+    r"methods?|results|discussion|conclusions?|limitations|аннотация|резюме|введение|материалы? и методы|методы|"
+    r"результаты|обсуждение|заключение|выводы)\b", re.I)
 SENTENCE_END = (".", "!", "?", ":", ";", ")", "»", '"', "”")
 
 
@@ -138,57 +143,113 @@ def _is_table_cells(text: str) -> bool:
     return digits > 0.3 or (short and not one_word_lines)
 
 
+WEIGHTS = ("bold", "semibold", "medium", "heavy", "black")
+
+
+def _read_page(page: pymupdf.Page, fonts: Counter) -> list[tuple]:
+    """Текстовые блоки страницы: строки со шрифтом, размером и жирностью."""
+    blocks = []
+    for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+        lines = []
+        for line in b["lines"]:
+            spans = [sp for sp in line["spans"] if sp["text"].strip()]
+            if spans:
+                lines.append(dict(text="".join(sp["text"] for sp in line["spans"]), font=spans[0]["font"],
+                                  size=min(sp["size"] for sp in spans),
+                                  bold=all(sp["flags"] & 16 or any(w in sp["font"].lower() for w in WEIGHTS)
+                                           for sp in spans)))
+            for sp in spans:
+                fonts[sp["font"], round(sp["size"], 1)] += len(sp["text"])
+        if lines:
+            rect = pymupdf.Rect(b["bbox"])
+            # у верхнего и нижнего края страницы — колонтитулы, там заголовков нет
+            edge = rect.y1 < 0.08 * page.rect.height or rect.y0 > 0.92 * page.rect.height
+            blocks.append((rect, lines, edge))
+    return blocks
+
+
+def _heading_level(text: str, line: dict, body: tuple, first_page: bool) -> int:
+    """1 — заголовок главы (намного крупнее текста), 2 — заголовок раздела, 0 — не заголовок.
+    Заголовок — известное название (Results, Введение…) или короткая строка крупнее основного текста либо жирная.
+    На первой странице шрифтом выделены название статьи, авторы, журнал — там только известные названия."""
+    text = text.strip()
+    if len(text) > 80 or len(text.split()) > 10 or text.endswith((".", ",", ";")) \
+            or not re.search(r"[^\W\d_]{3}", text) or TABLE_CAPTION.match(text) or FIGURE_CAPTION.match(text):
+        return 0
+    body_font, body_size = body
+    if not first_page and line["size"] >= body_size + 3:
+        return 1
+    if len(text) <= 40 and KNOWN_HEADING.match(text):
+        return 2
+    # жирный другим шрифтом и не мельче текста (мелкие жирные строки — подписи на рисунках)
+    bold = line["bold"] and line["font"] != body_font and line["size"] >= body_size - 0.6
+    return 2 if not first_page and (line["size"] >= body_size + 0.4 or bold) else 0
+
+
 def split_document(doc: dict) -> tuple[list[dict], list[dict]]:
     """Документ → абзацы текста и страницы с таблицами (их модель смотрит картинкой).
-    Абзац — текстовый блок PDF; блок без точки в конце продолжается в следующем (колонка, страница)."""
+    Абзац — текстовый блок PDF; блок без точки в конце продолжается в следующем (колонка, страница).
+    У абзаца — заголовок раздела статьи, под которым он стоит (Introduction, Results…)."""
     kinds = {p["page_no"]: p["kind"] for p in db.q("SELECT page_no, kind FROM pages WHERE doc_id=?", [doc["id"]])}
     pdf = pymupdf.open(pdf_path(doc))
-    pages = []
-    for page in pdf:
-        if kinds.get(page.number + 1) != "body":
-            pages.append(None)
-            continue
-        boxes = [pymupdf.Rect(t.bbox) for t in page.find_tables().tables]
-        blocks = [(pymupdf.Rect(b[:4]), b[4]) for b in page.get_text("blocks") if b[6] == 0 and b[4].strip()]
-        pages.append((boxes, blocks))
+    fonts = Counter()
+    pages = [None if kinds.get(page.number + 1) != "body"
+             else ([pymupdf.Rect(t.bbox) for t in page.find_tables().tables], _read_page(page, fonts))
+             for page in pdf]
+    body = fonts.most_common(1)[0][0] if fonts else ("", 0)  # шрифт и размер основного текста
 
     # колонтитулы: тот же текст (без цифр) на нескольких страницах
     key = lambda t: re.sub(r"[\d\s]+", "", t.lower())  # noqa: E731
-    seen = Counter(key(t) for p in pages if p for _, t in p[1] if len(t) < 200)
+    text_of = lambda lines: "\n".join(line["text"] for line in lines)  # noqa: E731
+    seen = Counter(key(text_of(ls)) for p in pages if p for _, ls, _ in p[1] if len(text_of(ls)) < 200)
     headers = {k for k, n in seen.items() if n >= 2}
 
-    paragraphs, tables, cur = [], [], None
+    paragraphs, tables, cur, chapter, heading = [], [], None, "", ""
     for no, p in enumerate(pages, start=1):
         if p is None:
             cur = None  # не продолжаем абзац через пропущенную страницу
             continue
         boxes, blocks = p
         has_table = bool(boxes)
-        for rect, text in blocks:
+        for rect, lines, edge in blocks:
+            text = text_of(lines)
             if REF_HEADING.search(text):
                 break  # дальше на странице список литературы
             if TABLE_CAPTION.match(text):
                 has_table = True
                 continue
-            if key(text) in headers or any(rect.intersects(b) for b in boxes) or _is_table_cells(text):
+            if any(rect.intersects(b) for b in boxes) or _is_table_cells(text):
                 continue
+            # заголовок — первая строка блока (номер раздела бывает отдельной строкой); дальше может идти текст
+            n = 2 if len(lines) > 1 and re.fullmatch(r"\s*\d+(\.\d+)*\.?\s*", lines[0]["text"]) else 1
+            title = " ".join(line["text"].strip() for line in lines[:n]).rstrip(":")
+            level = 0 if edge else _heading_level(title, lines[n - 1], body, no == 1)
+            if key(text) in headers and level != 1:
+                continue  # колонтитул; название главы в колонтитуле повторяется, но крупно оно только в начале главы
+            if level == 1:  # название главы бывает в две-три строки того же шрифта
+                while n < len(lines) and lines[n]["size"] == lines[n - 1]["size"]:
+                    title, n = f"{title} {lines[n]['text'].strip()}", n + 1
+            if level:
+                chapter, heading = (title, "") if level == 1 else (chapter, title)
+                cur, text = None, text_of(lines[n:])
+                if not text.strip():
+                    continue
             text = _clean(text)
             if cur and not cur["text"].endswith(SENTENCE_END):
                 marker = f"\n[[PAGE {no}]]\n" if no != cur["page_to"] else " "
                 cur.update(text=cur["text"] + marker + text, page_to=no)
             else:
-                cur = dict(page_from=no, page_to=no, text=text)
+                cur = dict(page_from=no, page_to=no, text=text, heading=" › ".join(filter(None, (chapter, heading))))
                 paragraphs.append(cur)
         if has_table:
             tables.append(dict(id=f"{doc['id']}_t{no}", page_from=no, page_to=no, kind="table"))
 
-    out, prev = [], ""
+    out = []
     for p in paragraphs:
         if len(p["text"]) >= SETTINGS.min_paragraph_chars:
             n = sum(1 for o in out if o["page_from"] == p["page_from"]) + 1
-            out.append(dict(p, id=f"{doc['id']}_p{p['page_from']}_{n}", kind="text", prev=prev[-500:],
+            out.append(dict(p, id=f"{doc['id']}_p{p['page_from']}_{n}", kind="text",
                             text=f"[[PAGE {p['page_from']}]]\n" + p["text"]))
-        prev = p["text"]
     return out, tables
 
 

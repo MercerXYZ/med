@@ -12,7 +12,7 @@ from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import db, export, ontology as O, pipeline, projects, prompts as P
+from . import db, export, pipeline, projects, prompts as P
 from .config import DATA_DIR, UPLOADS_DIR
 from .grading import udd_for
 from .groups import group_statement, live_facts, source_key
@@ -248,7 +248,8 @@ def _fact_out(r: dict) -> dict:
     judge = v.get("judge") or {}
     return dict(
         id=r["id"], statement=c.get("statement_ru") or "", quote=c.get("quote") or "", page=_page(r, c),
-        section=c.get("kr_section"), **{k: c.get(k) for k in P.CLAIM_PROPS if k not in ("statement_ru", "quote", "page")},
+        section=c.get("kr_section"), section_check=r["section_check"],
+        **{k: c.get(k) for k in P.CLAIM_PROPS if k not in ("statement_ru", "quote", "page", "kr_section")},
         **{k: c.get(k) for k in ("table", "row", "column", "value")},
         expert_comment=c.get("expert_comment") or "", status=r["status"], user_status=r["user_status"],
         doc_id=r["doc_id"], source=_source(doc), checks=fact_checks(v),
@@ -259,6 +260,7 @@ def _fact_out(r: dict) -> dict:
 @app.get("/api/projects/{pid}/facts")
 def facts(pid: str, status: str | None = None, section: str | None = None, doc: str | None = None,
           q: str | None = None, limit: int = 50, offset: int = 0):
+    """section=disputed — факты с пометкой «глава спорная»."""
     get("projects", pid)
     if status and status not in FACT_FILTERS:
         raise HTTPException(400, "status: " + " | ".join(FACT_FILTERS))
@@ -268,11 +270,12 @@ def facts(pid: str, status: str | None = None, section: str | None = None, doc: 
     for r in db.q("SELECT * FROM cards WHERE project_id=?", [pid]):
         c = db.effective(r)
         if (doc and r["doc_id"] != doc) or (status and not FACT_FILTERS[status](r)) \
-                or (section and c.get("kr_section") != section) \
+                or (section == "disputed" and not r["section_check"]) \
+                or (section and section != "disputed" and c.get("kr_section") != section) \
                 or (ql and ql not in " ".join(str(c.get(k) or "") for k in SEARCH_FIELDS).lower()):
             continue
         items.append(dict(id=r["id"], statement=c.get("statement_ru") or "", section=c.get("kr_section"),
-                          status=r["status"], user_status=r["user_status"], doc_id=r["doc_id"],
+                          disputed=bool(r["section_check"]), status=r["status"], user_status=r["user_status"], doc_id=r["doc_id"],
                           filename=docs[r["doc_id"]]["filename"], page=_page(r, c)))
     items.sort(key=lambda x: (x["filename"], x["page"] or 0, x["id"]))
     limit, offset = max(1, min(limit, 500)), max(0, offset)
@@ -343,7 +346,7 @@ def groups(pid: str):
                   and r["doc_id"] not in dup]
     unassigned.sort(key=lambda f: (f["filename"], f["page"] or 0, f["id"]))
     return dict(sections=[dict(section=s, title=P.SECTIONS[s], groups=sorted(by_sec[s], key=lambda g: -g["n_facts"]))
-                          for s in O.SECTIONS_ENUM if s in by_sec],
+                          for s in P.SECTIONS if s in by_sec],
                 unassigned=unassigned, unassigned_title=P.UNASSIGNED_TITLE)
 
 
@@ -423,8 +426,8 @@ def _thesis_fields(body: dict) -> dict:
     for k in ("body", "comment", "subsection_title", "grade_rationale"):
         if k in fields and not isinstance(fields[k], str):
             raise HTTPException(400, f"{k}: ожидается строка")
-    if fields.get("strength_phrase", O.PHRASES[0]) not in O.PHRASES:
-        raise HTTPException(400, "Вводная фраза: " + " | ".join(O.PHRASES))
+    if fields.get("strength_phrase", P.PHRASES[0]) not in P.PHRASES:
+        raise HTTPException(400, "Вводная фраза: " + " | ".join(P.PHRASES))
     if fields.get("direction", "positive") not in ("positive", "negative"):
         raise HTTPException(400, "direction: positive | negative")
     if fields.get("kr_section", "7") not in P.SECTIONS:
@@ -472,8 +475,8 @@ def add_thesis(pid: str, body: dict = Body(...)):
         raise HTTPException(400, "Неизвестный раздел КР")
     if not text:
         raise HTTPException(400, "Пустой текст тезиса")
-    if phrase and phrase not in O.PHRASES:
-        raise HTTPException(400, "Вводная фраза: " + " | ".join(O.PHRASES))
+    if phrase and phrase not in P.PHRASES:
+        raise HTTPException(400, "Вводная фраза: " + " | ".join(P.PHRASES))
     return _thesis_out(projects.add_expert_thesis(pid, section, phrase, text, str(body.get("comment") or "").strip()))
 
 

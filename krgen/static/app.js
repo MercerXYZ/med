@@ -31,6 +31,7 @@ const SECTIONS = [
 const SECTION_TITLE = Object.fromEntries(SECTIONS);
 const UNASSIGNED = ["none", "Категория не определена"];
 const SECTION_OPTS = [...SECTIONS.map(([k, t]) => [k, `${k} ${t}`]), UNASSIGNED];
+const DISPUTED = ["disputed", "Глава спорная"];
 const NARRATIVE = new Set(["1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "7"]);
 
 const FACT_STATE = {
@@ -58,7 +59,7 @@ const STAGE = {
   start: "Запуск",
   extract: "Извлечение фактов",
   verify: "Проверка фактов",
-  classify: "Разделы КР",
+  sections: "Проверка разделов КР",
   group: "Группировка",
   resolve: "Противоречия",
   kr: "Сборка КР",
@@ -628,7 +629,7 @@ function factsLayout() {
     ${headHtml("Факты", "", ` <span class="count" id="factsCount"></span>`)}
     <div class="filters">
       <select id="fStatus" aria-label="Статус">${optionsHtml(FACT_FILTERS, f.status, "Все статусы")}</select>
-      <select id="fSection" aria-label="Раздел КР">${optionsHtml(SECTION_OPTS, f.section, "Все разделы")}</select>
+      <select id="fSection" aria-label="Раздел КР">${optionsHtml([...SECTION_OPTS, DISPUTED], f.section, "Все разделы")}</select>
       <select id="fDoc" aria-label="Документ">${docOptions(f.doc)}</select>
       <input id="fQ" type="search" placeholder="Поиск по тексту" value="${esc(f.q)}" aria-label="Поиск">
     </div>
@@ -709,7 +710,12 @@ function drawFactList() {
 }
 
 function factRow(f) {
-  const meta = [f.section && (f.section === UNASSIGNED[0] ? UNASSIGNED[1].toLowerCase() : `раздел ${f.section}`), f.filename, f.page && `с. ${f.page}`].filter(Boolean).join(" · ");
+  const meta = [
+    f.section && (f.section === UNASSIGNED[0] ? UNASSIGNED[1].toLowerCase() : `раздел ${f.section}`),
+    f.disputed && "глава спорная",
+    f.filename,
+    f.page && `с. ${f.page}`,
+  ].filter(Boolean).join(" · ");
   return `<li><a class="fact-row" href="${esc(link("facts", f.id))}" data-fid="${esc(f.id)}">
     ${factPill(f.user_status || f.status)}
     <span class="fact-text">${esc(f.statement)}</span>
@@ -727,7 +733,10 @@ function updateFactRow(full) {
   const items = S.facts?.items || [];
   const i = items.findIndex((x) => x.id === full.id);
   if (i < 0) return;
-  items[i] = { ...items[i], statement: full.statement, section: full.section, page: full.page, status: full.status, user_status: full.user_status };
+  items[i] = {
+    ...items[i], statement: full.statement, section: full.section, disputed: !!full.section_check,
+    page: full.page, status: full.status, user_status: full.user_status,
+  };
   const a = $(`#factList .fact-row[data-fid="${CSS.escape(full.id)}"]`);
   if (a) a.parentElement.outerHTML = factRow(items[i]);
   markSelectedFact(S.route.id);
@@ -794,6 +803,7 @@ function factHtml(f) {
     </div>
     ${f.status !== "verified" && !f.user_status ? `<p class="muted small">В группы и КР идут только подтверждённые факты.</p>` : ""}
     ${f.pending ? factPendingHtml(f) : ""}
+    ${f.section_check ? sectionCheckHtml(f) : ""}
     <p class="fact-statement">${esc(f.statement)}</p>
     ${f.quote ? `<blockquote class="quote">${esc(f.quote)}</blockquote>` : ""}
     <div class="actions">
@@ -828,6 +838,29 @@ function factPendingHtml(f) {
       <button class="btn small" data-act="factPending" data-id="${esc(f.id)}" data-accept="1">Принять новую</button>
       <button class="btn small ghost" data-act="factPending" data-id="${esc(f.id)}" data-accept="">Оставить мою</button>
     </div></div>`;
+}
+
+function sectionCheckHtml(f) {
+  const c = f.section_check;
+  return `<div class="notice warn"><div>
+      <div>Глава спорная: раздел ${esc(secLabel(f.section))}, проверка предлагает ${esc(secLabel(c.section))}.</div>
+      ${c.reason ? `<div class="small">${esc(c.reason)}</div>` : ""}
+    </div>
+    <div class="actions">
+      <button class="btn small" data-act="factSection" data-id="${esc(f.id)}" data-section="${esc(c.section)}">Принять ${esc(c.section)}</button>
+      <button class="btn small ghost" data-act="factSection" data-id="${esc(f.id)}" data-section="${esc(f.section)}">Оставить ${esc(f.section)}</button>
+    </div></div>`;
+}
+
+async function factSection(btn) {
+  try {
+    const full = await api(`/api/facts/${enc(btn.dataset.id)}`, { method: "PATCH", body: { kr_section: btn.dataset.section } });
+    toast(`Раздел ${secLabel(btn.dataset.section)}`);
+    applyFact(full);
+    markDirty();
+  } catch (e) {
+    toast(e.message, "bad");
+  }
 }
 
 async function factPending(btn) {
@@ -1635,6 +1668,7 @@ const ACT = {
   moreFacts: () => loadFacts(false),
   factStatus: (el) => setFactStatus(el.dataset.id, el.dataset.status || null),
   factPending: (el) => factPending(el),
+  factSection: (el) => factSection(el),
   toggleFactEdit: () => toggleFactEdit(),
   openGroup: (el) => { S.focusGroup = el.dataset.id; go(link("groups", el.dataset.id)); },
   decide: (el) => decide(el),

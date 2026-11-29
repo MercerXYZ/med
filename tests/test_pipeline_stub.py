@@ -114,7 +114,8 @@ def a_extract(prompt):
         page, quote = cands[(2 * k) % len(cands)]
         c = dict(quote=quote, page=page, statement_ru=stmt, subject=subj, predicate="влияет на", object="исход",
                  negation=neg, population="дети" if age == "children" else "взрослые пациенты", age_group=age,
-                 conditions="", dose="", timing="", topic_relevance="direct", secondary_citation=False)
+                 conditions="", dose="", timing="", topic_relevance="direct", secondary_citation=False,
+                 kr_section=sec)
         if not sec.startswith("1"):
             c["intervention_type"] = "diagnostic" if sec.startswith("2") else "therapeutic"
         claims.append(c)
@@ -136,7 +137,7 @@ def a_table(prompt):
     return {"claims": [dict(table="Table 1", row=label, column="", value=value, statement_ru=TABLE_STATEMENT,
                             subject=label, predicate="равно", object=value, negation=False,
                             population="взрослые пациенты", age_group="adults", conditions="", dose="", timing="",
-                            topic_relevance="direct", secondary_citation=False)]}
+                            topic_relevance="direct", secondary_citation=False, kr_section="3.1")]}
 
 
 def a_judge(prompt):
@@ -159,8 +160,16 @@ def _opposite(k1: tuple, k2: tuple) -> bool:
     return k1[0] == k2[0] and k1[2] == k2[2] and k1[1] != k2[1]
 
 
-def a_classify(prompt):
-    return {"results": [dict(id=it["id"], section=SPEC[it["statement"]][0]) for it in _json_after(prompt, "Факты:\n")]}
+DISPUTED = "Местные антибиотики дополняют системную профилактику у взрослых"
+
+
+def a_section_check(prompt):
+    out = []
+    for it in _json_after(prompt, "Проверь разделы:\n"):
+        disputed = it["statement"] == DISPUTED
+        out.append(dict(id=it["id"], section="3.3" if disputed else it["kr_section"],
+                         reason="Антибиотики — раздел 3.3" if disputed else ""))
+    return {"results": out}
 
 
 def a_group(prompt):
@@ -219,7 +228,8 @@ def a_narrative(prompt):
     return {"paragraphs": paras}
 
 
-ANSWERS = dict(biblio=a_biblio, extract=a_extract, table=a_table, judge=a_judge, classify=a_classify, group=a_group,
+ANSWERS = dict(biblio=a_biblio, extract=a_extract, table=a_table, judge=a_judge, section_check=a_section_check,
+               group=a_group,
                group_merge=a_group_merge, synth=a_synth, narrative=a_narrative)
 
 
@@ -246,7 +256,7 @@ def patch_model():
     llm._sdk_call = no_sdk
     llm.call_json = fake_call_json
     import importlib
-    for name in ("extract", "verify", "classify", "groups", "synth", "pipeline", "server"):
+    for name in ("extract", "verify", "section_check", "groups", "synth", "pipeline", "server"):
         importlib.import_module("krgen." + name)
     for name, mod in list(sys.modules.items()):
         if name.startswith("krgen.") and hasattr(mod, "call_json"):
@@ -272,18 +282,50 @@ def part_rules() -> None:
 
 
 def part_ontology() -> None:
-    from krgen import ontology as O
-    parts = {"BIBLIO_SYSTEM": "source", "EXTRACT_SYSTEM": "evidence_unit", "JUDGE_SYSTEM": "evidence_unit",
-             "CLASSIFY_SYSTEM": "kr_section_enum", "GROUP_SYSTEM": "consensus", "GROUP_MERGE_SYSTEM": "consensus",
-             "SYNTH_SYSTEM": "recommendation_thesis"}
+    schema = json.loads((ROOT / "kr_recommendation.schema.json").read_text(encoding="utf-8"))
+    defs = schema["$defs"]
+
+    def resolve(node):
+        if isinstance(node, list):
+            return [resolve(x) for x in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            ref = defs[node["$ref"].split("/")[-1]]
+            return resolve({**ref, **{k: v for k, v in node.items() if k != "$ref"}})
+        return {k: resolve(v) for k, v in node.items() if k != "$comment"}
+
+    def part(name, keys=None):
+        d = resolve(defs[name])
+        if keys:
+            d["properties"] = {k: d["properties"][k] for k in keys}
+            d["required"] = [k for k in d.get("required", []) if k in keys]
+        return {name: d}
+
+    parts = {"ONT_SOURCE": part("source"),
+             "ONT_EVIDENCE": part("evidence_unit", ["subject", "predicate", "object", "negation", "intervention_type"]),
+             "ONT_SECTIONS": part("kr_section_enum"), "ONT_CONSENSUS": part("consensus"),
+             "ONT_THESIS": part("recommendation_thesis", ["subsection_title", "statement", "direction",
+                                                          "strength_phrase", "intervention", "evidence_backed_core",
+                                                          "expert_additions", "quality_criterion"])}
+    check("куски онтологии в промптах совпадают с kr_recommendation.schema.json",
+          all(json.loads(getattr(P, k)) == v for k, v in parts.items()))
+    used = {"BIBLIO_SYSTEM": ["ONT_SOURCE"], "EXTRACT_SYSTEM": ["ONT_EVIDENCE", "ONT_SECTIONS"],
+            "TABLE_SYSTEM": ["ONT_EVIDENCE", "ONT_SECTIONS"], "JUDGE_SYSTEM": ["ONT_EVIDENCE"],
+            "SECTION_CHECK_SYSTEM": ["ONT_SECTIONS"], "GROUP_SYSTEM": ["ONT_CONSENSUS"],
+            "GROUP_MERGE_SYSTEM": ["ONT_CONSENSUS"], "SYNTH_SYSTEM": ["ONT_THESIS"]}
     check("каждый этап получает в промпт свою часть онтологии",
-          all("kr_recommendation.schema.json" in getattr(P, k) and f'"{d}"' in getattr(P, k) for k, d in parts.items()))
-    check("перечисления схем ответа взяты из онтологии",
-          P.BIBLIO_SCHEMA["properties"]["study_design"]["enum"] == O.enum("study_design_enum")
-          and P.CLASSIFY_SCHEMA["properties"]["results"]["items"]["properties"]["section"]["enum"][:-1]
-          == O.enum("kr_section_enum")
-          and P.EXTRACT_SCHEMA["properties"]["claims"]["items"]["properties"]["intervention_type"]["enum"]
-          == O.enum("intervention_type_enum"))
+          all(getattr(P, o) in getattr(P, k) for k, os_ in used.items() for o in os_))
+    meta = defs["kr_meta"]["properties"]
+    check("перечисления совпадают с онтологией",
+          P.STUDY_DESIGNS == defs["study_design_enum"]["enum"]
+          and list(P.SECTIONS) == defs["kr_section_enum"]["enum"]
+          and P.INTERVENTION_TYPES == defs["intervention_type_enum"]["enum"]
+          and P.PHRASES == defs["recommendation_thesis"]["properties"]["strength_phrase"]["enum"]
+          and P.AGE_CATEGORIES == meta["age_category"]["enum"] and P.ICD_PATTERN == meta["icd_codes"]["items"]["pattern"])
+    check("раздел КР ставится при извлечении",
+          P.EXTRACT_SCHEMA["properties"]["claims"]["items"]["properties"]["kr_section"]["enum"]
+          == [*P.SECTIONS, P.UNASSIGNED] and "kr_section" in P.TABLE_SCHEMA["properties"]["claims"]["items"]["required"])
 
 
 def kr_items(model: dict) -> list[dict]:
@@ -506,6 +548,16 @@ def part_api(pid: str) -> None:
               and c.get(f"/api/projects/{pid}/facts", params={"q": "рентгенография"}).json()["total"] == 2
               and len(c.get(f"/api/projects/{pid}/facts", params={"limit": 4, "offset": 8}).json()["items"]) == 3)
         check("неверный статус фильтра → 400", c.get(f"/api/projects/{pid}/facts", params={"status": "x"}).status_code == 400)
+        disputed = c.get(f"/api/projects/{pid}/facts", params={"section": "disputed"}).json()["items"]
+        check("глава спорная: фильтр и пометка", len(disputed) == 1 and disputed[0]["disputed"]
+              and disputed[0]["statement"] == DISPUTED and disputed[0]["section"] == "3.2", disputed)
+        if disputed:
+            did = disputed[0]["id"]
+            sc = c.get(f"/api/facts/{did}").json()["section_check"]
+            check("глава спорная: предложенный раздел и причина", sc == {"section": "3.3", "reason": "Антибиотики — раздел 3.3"}, sc)
+            r = c.patch(f"/api/facts/{did}", json={"kr_section": "3.2"})
+            check("эксперт оставил раздел — пометка снята", r.status_code == 200 and r.json()["section_check"] is None
+                  and r.json()["section"] == "3.2")
 
         fid = next(x["id"] for x in fl["items"] if x["section"] == "3.2" and x["status"] == "verified")
         r = c.get(f"/api/facts/{fid}")
@@ -726,6 +778,14 @@ def part_tables() -> None:
           and STATE["images"] >= 2, (len(rows), STATE["images"]))
     check("факт из таблицы проверен: значение на странице, рецензент согласен",
           rows and rows[0]["status"] == "verified", rows and rows[0]["verification"]["issues"])
+    doc2 = add_document(pid, PDFS[1])
+    paras = split_document(db.q1("SELECT * FROM documents WHERE id=?", [doc2["id"]]))[0]
+    heads = [p["heading"] for p in paras]
+    check("у абзаца — заголовок раздела статьи", {"PATIENTS", "RESULTS", "DISCUSSION"} <= set(heads)
+          and heads.index("PATIENTS") < heads.index("RESULTS") < heads.index("DISCUSSION"), sorted(set(heads)))
+    last = paras[-1]
+    check("заголовок раздела статьи — в промпте извлечения",
+          f"ЗАГОЛОВОК РАЗДЕЛА СТАТЬИ: {last['heading']}" in P.extract_prompt("тема", {}, last), last["heading"])
 
 
 def no_disclaimers() -> None:
@@ -751,7 +811,8 @@ def part_sections(pid: str) -> None:
         check("ссылки КР ведут на существующие группы", all(g in known for it in items for g in it["group_ids"]))
         live = groups.live_facts(pid)
         fid = sorted(live)[0]
-        db.update("cards", fid, section=P.UNASSIGNED)
+        db.update("cards", fid, auto={**db.q1("SELECT auto FROM cards WHERE id=?", [fid])["auto"],
+                                      "kr_section": P.UNASSIGNED})
         check("факт без раздела не идёт в группы", fid not in groups.live_facts(pid))
         asyncio.run(pipeline.run_project(pid, stages=server.RUN_STAGES["kr"]))
         g = c.get(f"/api/projects/{pid}/groups").json()

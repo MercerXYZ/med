@@ -1,7 +1,6 @@
-"""Промпты и схемы ответов модели. Типы и перечисления полей берутся из онтологии (ontology.py)."""
+"""Промпты и схемы ответов модели. В системные промпты вставлены нужные куски онтологии предметной области
+(kr_recommendation.schema.json): так модель знает типы, перечисления и ограничения полей, с которыми работает."""
 from __future__ import annotations
-
-from . import ontology as O
 
 SECTIONS = {
     "1.1": "Определение заболевания или состояния",
@@ -23,11 +22,18 @@ SECTIONS = {
     "6": "Организация оказания медицинской помощи",
     "7": "Дополнительная информация (факторы, влияющие на исход)",
 }
-assert list(SECTIONS) == O.SECTIONS_ENUM
 NARRATIVE_SECTIONS = ("1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "7")
 UNASSIGNED = "none"  # раздел не определён: факт в группы и КР не идёт
 UNASSIGNED_TITLE = "Категория не определена"
-AGE_GROUPS = [*O.AGE_CATEGORIES, "unspecified"]
+STUDY_DESIGNS = ["meta_analysis_rct", "systematic_review_rct", "rct", "meta_analysis_diagnostic",
+                 "diagnostic_with_reference", "diagnostic_without_reference", "cohort", "case_control",
+                 "non_comparative", "case_series", "case_report", "expert_opinion"]
+INTERVENTION_TYPES = ["diagnostic", "therapeutic", "preventive", "rehab"]
+PHRASES = ["Рекомендуется", "Рекомендуется рассмотреть возможность", "Не рекомендуется",
+           "Не рекомендуется рассматривать"]
+AGE_CATEGORIES = ["adults", "children", "mixed"]
+AGE_GROUPS = [*AGE_CATEGORIES, "unspecified"]
+ICD_PATTERN = r"^[A-ZА-Я][0-9]{2}(\.[0-9]{1,2})?$"
 CONFLICT_KINDS = ["direction", "numbers", "other"]
 
 
@@ -39,17 +45,152 @@ def arr(items: dict) -> dict:
     return {"type": "array", "items": items}
 
 
+def enum(values) -> dict:
+    return {"type": "string", "enum": list(values)}
+
+
 STR = {"type": "string"}
+INT = {"type": "integer"}
+BOOL = {"type": "boolean"}
 IDS = arr(STR)
+
+# ------------------------------------------------- куски онтологии (JSON Schema) ---
+ONTOLOGY = ("Онтология предметной области (фрагмент kr_recommendation.schema.json). "
+            "Соблюдай типы, перечисления и ограничения полей:")
+
+ONT_SOURCE = r"""{
+ "source": {
+  "type": "object",
+  "description": "Библиографический источник доказательства.",
+  "required": ["title", "study_design"],
+  "additionalProperties": false,
+  "properties": {
+   "doi": {"type": "string"},
+   "pmid": {"type": "string", "pattern": "^[0-9]+$"},
+   "title": {"type": "string", "minLength": 3},
+   "authors": {
+    "type": "array",
+    "items": {"type": "string"}
+   },
+   "year": {"type": "integer", "minimum": 1900, "maximum": 2100},
+   "journal": {"type": "string"},
+   "study_design": {"type": "string", "description": "Дизайн исследования-источника. Маппится в УДД через справочник udd_mapping (зависит от scale_ref).", "enum": ["meta_analysis_rct", "systematic_review_rct", "rct", "meta_analysis_diagnostic", "diagnostic_with_reference", "diagnostic_without_reference", "cohort", "case_control", "non_comparative", "case_series", "case_report", "expert_opinion"]},
+   "sample_size": {"type": ["integer", "null"], "minimum": 0},
+   "population": {"type": "string"}
+  }
+ }
+}"""
+
+ONT_EVIDENCE = r"""{
+ "evidence_unit": {
+  "type": "object",
+  "description": "Доказательство из научной статьи. Расширение существующего триплета (subject/predicate/object + ~20 полей).",
+  "required": ["subject", "predicate", "object"],
+  "additionalProperties": true,
+  "properties": {
+   "subject": {"type": "string", "minLength": 1},
+   "predicate": {"type": "string", "minLength": 1},
+   "object": {"type": "string", "minLength": 1},
+   "negation": {"type": "boolean", "default": false, "description": "Отрицательное доказательство (вмешательство НЕ эффективно)."},
+   "intervention_type": {"type": "string", "enum": ["diagnostic", "therapeutic", "preventive", "rehab"], "description": "Тип вмешательства доказательства. Определяет применяемую шкалу УДД. Должен совпадать с типом тезиса, к которому оно привязано."}
+  }
+ }
+}"""
+
+ONT_SECTIONS = r"""{
+ "kr_section_enum": {"type": "string", "description": "Раздел КР по типовой структуре приказа 103н.", "enum": ["1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "2.1", "2.2", "2.3", "2.4", "2.5", "3.1", "3.2", "3.3", "4", "5", "6", "7"]}
+}"""
+
+ONT_CONSENSUS = r"""{
+ "consensus": {
+  "type": "object",
+  "required": ["agreement"],
+  "additionalProperties": false,
+  "properties": {
+   "agreement": {"type": "string", "enum": ["consistent", "mixed", "conflicting"], "description": "Согласованность доказательств между собой."},
+   "conflicting_refs": {
+    "type": "array",
+    "items": {"type": "string", "pattern": "^ev_[0-9A-Za-z_]+$"},
+    "description": "Пары/группы доказательств, противоречащих друг другу."
+   }
+  }
+ }
+}"""
+
+ONT_THESIS = r"""{
+ "recommendation_thesis": {
+  "type": "object",
+  "description": "Тезис-рекомендация. Единица текста КР с УУР/УДД.",
+  "required": ["statement", "direction", "intervention"],
+  "additionalProperties": false,
+  "properties": {
+   "subsection_title": {"type": "string"},
+   "statement": {"type": "string", "minLength": 10, "description": "Канонический текст тезиса. Должен начинаться с strength_phrase."},
+   "direction": {"type": "string", "enum": ["positive", "negative"], "description": "Положительный (рекомендовать) или отрицательный (не рекомендовать) тезис, согласно п. приказа 103н."},
+   "strength_phrase": {"type": "string", "enum": ["Рекомендуется", "Рекомендуется рассмотреть возможность", "Не рекомендуется", "Не рекомендуется рассматривать"], "description": "Детерминированно выводится из пары (direction, uur)."},
+   "intervention": {
+    "type": "object",
+    "required": ["type", "scale_ref"],
+    "additionalProperties": false,
+    "properties": {
+     "type": {"type": "string", "enum": ["diagnostic", "therapeutic", "preventive", "rehab"]},
+     "scale_ref": {"type": "string", "enum": ["udd_diagnostic", "udd_treatment"], "description": "Какую шкалу УДД применять. diagnostic -> udd_diagnostic; therapeutic/preventive/rehab -> udd_treatment."},
+     "action": {"type": "string", "description": "Что делается (вмешательство)."},
+     "target_population": {"type": "string", "description": "Целевая популяция (P в PICO)."},
+     "comparator": {"type": ["string", "null"], "description": "Сравнение (C в PICO)."},
+     "outcome": {"type": "string", "description": "Исход / цель (O в PICO)."},
+     "mnn": {"type": ["string", "null"], "description": "Международное непатентованное наименование (для лекарств)."},
+     "atc_code": {"type": ["string", "null"], "description": "Код АТХ (WHO ATC), напр. M01AB15."}
+    },
+    "allOf": [{"if": {"properties": {"type": {"const": "diagnostic"}}}, "then": {"properties": {"scale_ref": {"const": "udd_diagnostic"}}}}, {"if": {"properties": {"type": {"enum": ["therapeutic", "preventive", "rehab"]}}}, "then": {"properties": {"scale_ref": {"const": "udd_treatment"}}}}]
+   },
+   "evidence_backed_core": {"type": "string", "description": "Та часть тезиса, которая прямо подтверждается evidence_refs. Ядро рекомендации без экспертных надстроек."},
+   "expert_additions": {
+    "type": "array",
+    "description": "Конкретные утверждения тезиса (пороги, сроки, организационные требования), которые НЕ выводятся напрямую из источников. Механизм отлова фабрикованных привязок: если число/условие приписано источнику, где его нет, оно попадает сюда с basis=expert_consensus.",
+    "items": {
+     "type": "object",
+     "required": ["claim", "basis"],
+     "additionalProperties": false,
+     "properties": {
+      "claim": {"type": "string", "description": "Конкретное добавочное утверждение (напр. «оптимум 6–8 ч для травм <24 ч»)."},
+      "basis": {"type": "string", "enum": ["expert_consensus", "evidence+expert", "guideline_cross_ref"], "description": "Основание: expert_consensus — только экспертное мнение; evidence+expert — частично из источника; guideline_cross_ref — из другого документа/КР."},
+      "refs": {
+       "type": "array",
+       "items": {"type": "string", "pattern": "^ev_[0-9A-Za-z_]+$"},
+       "description": "Источники, если basis включает доказательства. Пусто для чистого expert_consensus."
+      }
+     }
+    }
+   },
+   "quality_criterion": {
+    "type": "object",
+    "description": "Данные для строки таблицы «Критерии оценки качества медицинской помощи».",
+    "required": ["is_criterion"],
+    "additionalProperties": false,
+    "properties": {
+     "is_criterion": {"type": "boolean"},
+     "criterion_text": {"type": ["string", "null"], "description": "Формулировка в прошедшем времени совершённого действия («Выполнена...», «Проведено...»). НЕ копия statement. null, если тезис не критерий."},
+     "applicable_stage": {"type": "string", "enum": ["diagnosis", "treatment", "rehabilitation", "prevention"]},
+     "measurable": {"type": "boolean", "description": "Измеримый/проверяемый критерий."},
+     "auto_eligible": {"type": "boolean", "description": "Автоматически отобран в таблицу: uur in {A,B} И type in {diagnostic,therapeutic} И measurable=true."}
+    },
+    "allOf": [{"if": {"properties": {"is_criterion": {"const": true}}}, "then": {"required": ["criterion_text", "applicable_stage", "measurable"]}}]
+   }
+  },
+  "allOf": [{"if": {"properties": {"direction": {"const": "positive"}}}, "then": {"properties": {"strength_phrase": {"enum": ["Рекомендуется", "Рекомендуется рассмотреть возможность"]}}}}, {"if": {"properties": {"direction": {"const": "negative"}}}, "then": {"properties": {"strength_phrase": {"enum": ["Не рекомендуется", "Не рекомендуется рассматривать"]}}}}, {"if": {"required": ["consensus"], "properties": {"consensus": {"required": ["agreement"], "properties": {"agreement": {"const": "conflicting"}}}}}, "then": {"properties": {"uur": {"enum": ["B", "C"]}}}}]
+ }
+}"""
 
 # ------------------------------------------------------------------ biblio ---
 BIBLIO_SYSTEM = f"""Ты библиограф. По первым страницам научной публикации заполни описание источника (определение source онтологии).
 Бери данные только из текста. Если поля в тексте нет — пустая строка, для чисел 0. Не дополняй из памяти, даже если узнал статью.
 study_design определи по описанию методов. Клинические руководства, учебники, обзоры без систематического поиска и статьи-мнения — expert_opinion.
 
-{O.prompt(source=O.part("source"))}"""
-BIBLIO_SCHEMA = obj(O.fields("source", ["title", "authors", "year", "journal", "doi", "pmid", "study_design",
-                                        "sample_size", "population"]))
+{ONTOLOGY}
+{ONT_SOURCE}"""
+BIBLIO_SCHEMA = obj({"title": STR, "authors": IDS, "year": INT, "journal": STR, "doi": STR, "pmid": STR,
+                     "study_design": enum(STUDY_DESIGNS), "sample_size": INT, "population": STR})
 
 
 def biblio_prompt(text: str) -> str:
@@ -57,15 +198,42 @@ def biblio_prompt(text: str) -> str:
 
 
 # ----------------------------------------------------------------- extract ---
-_EVIDENCE = O.prompt(evidence_unit=O.part("evidence_unit", ["subject", "predicate", "object", "negation",
-                                                            "intervention_type"]))
 _FIELD_RULES = """- statement_ru — точная русская формулировка. Числа, дозы, пороги, сроки, группы пациентов и отрицания переносятся без изменений. «Не выявлено различий» — не то же, что «эффективно»; «не уступает» — не то же, что «лучше».
 - subject, predicate, object — триплет доказательства: subject — метод, вмешательство или состояние; predicate — отношение («снижает», «выявляет», «показан при», «встречается у»); object — исход, цель или группа.
 - negation=true — отрицательное доказательство: вмешательство не эффективно, вредно, не рекомендуется или не дало различий.
 - intervention_type — тип вмешательства по онтологии. Для сведений о заболевании без вмешательства (определение, эпидемиология, классификация) поле не заполняй.
 - Ничего не добавляй от себя и не дополняй из памяти. Если поля нет в источнике — пустая строка. Возраст — unspecified, если не указан; группу пациентов можно взять из описания источника.
 - topic_relevance: direct — относится к теме КР; indirect — общее положение (обезболивание, профилактика тромбоэмболии и инфекций, анестезия), применимое к теме; none — к теме не относится.
-- secondary_citation=true, если авторы пересказывают чужие работы (со ссылкой [n] или «по данным X и соавт.»), а не свои результаты."""
+- secondary_citation=true, если авторы пересказывают чужие работы (со ссылкой [n] или «по данным X и соавт.»), а не свои результаты.
+- kr_section — раздел клинической рекомендации, в котором доказательство будет использовано (список ниже)."""
+
+# краткое описание разделов — для извлечения; подробное (SECTION_GUIDE) — для проверки раздела
+SECTION_BRIEF = {
+    "1.1": "что это за заболевание, границы понятия",
+    "1.2": "причины, механизм травмы, анатомия, патогенез",
+    "1.3": "частота, распространённость, группы риска",
+    "1.4": "коды МКБ-10",
+    "1.5": "классификации, типы переломов",
+    "1.6": "симптомы, течение и исходы без привязки к методу лечения",
+    "2.1": "жалобы, анамнез",
+    "2.2": "осмотр, клинические тесты",
+    "2.3": "лабораторные анализы",
+    "2.4": "рентгенография, КТ, МРТ, УЗИ; рентгенологические параметры, оценка репозиции по снимкам",
+    "2.5": "иная диагностика, консультации",
+    "3.1": "репозиция, гипс и иная иммобилизация, лечение без операции",
+    "3.2": "показания к операции, остеосинтез, доступы",
+    "3.3": "обезболивание, антибиотики, профилактика тромбоза, кровопотеря, другие лекарства",
+    "4": "ЛФК, восстановление функции, возврат к нагрузкам",
+    "5": "профилактика переломов, диспансерное наблюдение",
+    "6": "где и кем оказывается помощь, госпитализация, маршрутизация",
+    "7": "что влияет на исход: прогноз, возраст, сопутствующие болезни, качество репозиции",
+}
+
+_SECTION_RULES = f"""Разделы КР (kr_section):
+{chr(10).join(f"{k} {SECTIONS[k]}: {v}" for k, v in SECTION_BRIEF.items())}
+- Доказательство о методе диагностики, лечения, реабилитации или профилактики — в раздел этого метода, даже если оно получено на другой группе пациентов. Сведения о заболевании без метода — в разделы 1.x или 7.
+- Обезболивание, антибиотики, профилактика тромбоза и кровопотери — раздел 3.3.
+- "{UNASSIGNED}" — только если доказательство не годится ни для одного раздела."""
 
 EXTRACT_SYSTEM = f"""Ты аналитик доказательной медицины и готовишь материал для клинической рекомендации (КР) Минздрава РФ по приказу № 103н.
 Тебе дают один абзац научной публикации. Извлеки из него все атомарные доказательства (evidence_unit онтологии): о диагностике, лечении, реабилитации, профилактике, организации помощи, а также определения, классификации, эпидемиологию и клиническую картину. В одном абзаце может быть много доказательств.
@@ -75,24 +243,31 @@ EXTRACT_SYSTEM = f"""Ты аналитик доказательной медиц
 - Одно доказательство — один факт. Если в предложении два вмешательства или два исхода, это два доказательства (цитата может совпадать).
 {_FIELD_RULES}
 - page — номер из ближайшего предшествующего маркера [[PAGE N]].
-- Предыдущий текст дан только для понимания, о ком и о чём речь; доказательства из него не извлекай.
+- Заголовок раздела статьи, под которым стоит абзац (Introduction, Results, Discussion и т. п.), показывает, чьи это данные: во введении и обсуждении авторы обычно пересказывают чужие работы, в результатах — свои. С разделом КР его не путай.
 - Не извлекай ссылки на литературу, благодарности, конфликты интересов, выходные данные, цели и описание методов самого исследования, характеристики выборки, планы будущих исследований.
 - Если в абзаце нет клинических утверждений — верни пустой список.
 
-{_EVIDENCE}"""
+{_SECTION_RULES}
 
+{ONTOLOGY}
+{ONT_EVIDENCE}
+{ONT_SECTIONS}"""
+
+EVIDENCE_PROPS = {"subject": STR, "predicate": STR, "object": STR, "negation": BOOL,
+                  "intervention_type": enum(INTERVENTION_TYPES)}
 CLAIM_PROPS = {
     "quote": STR,
-    "page": {"type": "integer"},
+    "page": INT,
     "statement_ru": STR,
-    **O.fields("evidence_unit", ["subject", "predicate", "object", "negation", "intervention_type"]),
+    **EVIDENCE_PROPS,
     "population": {"type": "string", "description": "Группа пациентов"},
-    "age_group": {"type": "string", "enum": AGE_GROUPS},
+    "age_group": enum(AGE_GROUPS),
     "conditions": {"type": "string", "description": "Условия, показания, ограничения, пороги"},
     "dose": STR,
     "timing": STR,
-    "topic_relevance": {"type": "string", "enum": ["direct", "indirect", "none"]},
-    "secondary_citation": {"type": "boolean"},
+    "topic_relevance": enum(["direct", "indirect", "none"]),
+    "secondary_citation": BOOL,
+    "kr_section": enum([*SECTIONS, UNASSIGNED]),
 }
 EXTRACT_SCHEMA = obj({"claims": arr(obj(CLAIM_PROPS, [k for k in CLAIM_PROPS if k != "intervention_type"]))})
 
@@ -106,9 +281,9 @@ def _source_line(topic: str, biblio: dict) -> str:
 
 
 def extract_prompt(topic: str, biblio: dict, paragraph: dict) -> str:
-    prev = f"ПРЕДЫДУЩИЙ ТЕКСТ (только для контекста):\n<<<\n…{paragraph['prev']}\n>>>\n\n" if paragraph["prev"] else ""
-    return (_source_line(topic, biblio) + "\n" + prev
-            + f"АБЗАЦ (маркеры [[PAGE N]] — номера страниц PDF):\n<<<\n{paragraph['text']}\n>>>")
+    heading = f"ЗАГОЛОВОК РАЗДЕЛА СТАТЬИ: {paragraph['heading']}\n" if paragraph["heading"] else ""
+    return (_source_line(topic, biblio) + heading
+            + f"\nАБЗАЦ (маркеры [[PAGE N]] — номера страниц PDF):\n<<<\n{paragraph['text']}\n>>>")
 
 
 # ------------------------------------------------------------------ tables ---
@@ -124,7 +299,11 @@ TABLE_SYSTEM = f"""Ты аналитик доказательной медици
 {_FIELD_RULES}
 - Если на изображении нет таблицы с клиническими данными — верни пустой список.
 
-{_EVIDENCE}"""
+{_SECTION_RULES}
+
+{ONTOLOGY}
+{ONT_EVIDENCE}
+{ONT_SECTIONS}"""
 
 TABLE_CLAIM_PROPS = {
     "table": {"type": "string", "description": "Номер и название таблицы"},
@@ -151,17 +330,18 @@ JUDGE_SYSTEM = f"""Ты независимый рецензент-методол
 - issues: не больше 2 пунктов по-русски, каждый — одно предложение до 120 символов; пустой список, если проблем нет.
 Будь строг: при сомнении — partial.
 
-{O.prompt(evidence_unit=O.part("evidence_unit", ["subject", "predicate", "object", "negation"]))}"""
+{ONTOLOGY}
+{ONT_EVIDENCE}"""
 JUDGE_SCHEMA = obj({"results": arr(obj({
     "card_id": STR,
-    "entailment": {"type": "string", "enum": ["supported", "partial", "not_supported"]},
-    "numbers_ok": {"type": "boolean"},
-    "negation_ok": {"type": "boolean"},
-    "population_ok": {"type": "boolean"},
+    "entailment": enum(["supported", "partial", "not_supported"]),
+    "numbers_ok": BOOL,
+    "negation_ok": BOOL,
+    "population_ok": BOOL,
     "issues": IDS,
 }))})
 
-# ---------------------------------------------------------------- classify ---
+# ------------------------------------------------------- проверка раздела КР ---
 SECTION_GUIDE = {
     "1.1": "что это за заболевание или состояние, его суть и границы понятия: какие травмы и локализации относятся к теме",
     "1.2": "причины и механизм травмы, анатомия и биомеханика области, как формируется смещение отломков, "
@@ -195,26 +375,29 @@ SECTION_GUIDE = {
          "сопутствующих заболеваний и качества репозиции на результат",
 }
 
-CLASSIFY_SYSTEM = f"""Ты распределяешь доказательства из научных статей по разделам клинической рекомендации (КР) Минздрава РФ (поле kr_section онтологии). Тема КР, коды МКБ-10 и возрастная группа даны в запросе: выбирай раздел так, как доказательство будет использовано в КР именно по этой теме.
+SECTION_CHECK_SYSTEM = f"""Ты независимый рецензент. Аналитик извлёк доказательства из научных статей и каждому присвоил раздел клинической рекомендации (КР) Минздрава РФ (kr_section). Проверь, верно ли выбран раздел. Тема КР, коды МКБ-10 и возрастная группа даны в запросе: раздел выбирается так, как доказательство будет использовано в КР именно по этой теме.
 Разделы:
 {chr(10).join(f"{k} {SECTIONS[k]} — {v}" for k, v in SECTION_GUIDE.items())}
-Правила:
+Правила выбора раздела:
 1. Каждому доказательству — ровно один раздел. Доказательство о методе диагностики, лечения, реабилитации или профилактики относится к разделу этого метода, даже если получено на другой группе пациентов. Сведения о заболевании без метода — в разделы 1.x или 7.
 2. Обезболивание, антибиотики, профилактика тромбоза и кровопотери из смежной хирургии — раздел 3.3.
-3. section = "{UNASSIGNED}", только если доказательство не годится ни для одного раздела: не связано с ведением пациентов по теме КР ни прямо, ни косвенно или не несёт клинического смысла.
+3. "{UNASSIGNED}" — только если доказательство не годится ни для одного раздела: не связано с ведением пациентов по теме КР ни прямо, ни косвенно или не несёт клинического смысла.
+Для каждого доказательства: section — раздел, который ты считаешь верным; если раздел аналитика подходит, повтори его. reason — одно предложение до 120 символов, почему раздел аналитика неверен; пустая строка, если он верен.
 Используй только id из входного списка.
 
-{O.prompt(kr_section_enum=O.part("kr_section_enum"))}"""
-CLASSIFY_SCHEMA = obj({"results": arr(obj({
+{ONTOLOGY}
+{ONT_SECTIONS}"""
+SECTION_CHECK_SCHEMA = obj({"results": arr(obj({
     "id": STR,
-    "section": {"type": "string", "enum": [*O.SECTIONS_ENUM, UNASSIGNED]},
+    "section": enum([*SECTIONS, UNASSIGNED]),
+    "reason": STR,
 }))})
 
 # ------------------------------------------------------------------- group ---
 _CONFLICT = obj({
     "side_a": IDS,
     "side_b": IDS,
-    "kind": {"type": "string", "enum": CONFLICT_KINDS},
+    "kind": enum(CONFLICT_KINDS),
     "description": STR,
 })
 _GROUP_RULES = """Не объединяй: взрослых и детей; доказательства с negation=true и negation=false; разные препараты, методы, дозы, сроки, пороги, показания.
@@ -226,7 +409,8 @@ groups — группы доказательств, которые утверж�
 conflicts — противоречия между доказательствами; side_a и side_b — id доказательств каждой стороны.
 {_GROUP_RULES}
 
-{O.prompt(consensus=O.part("consensus"))}"""
+{ONTOLOGY}
+{ONT_CONSENSUS}"""
 GROUP_SCHEMA = obj({"groups": arr(obj({"statement": STR, "card_ids": IDS})), "conflicts": arr(_CONFLICT)})
 
 GROUP_MERGE_SYSTEM = f"""Ты сводишь группы доказательств одного раздела клинической рекомендации. Группы собраны по частям (part); внутри одной части группировка уже сделана.
@@ -234,12 +418,11 @@ merge — списки id групп из разных частей, котор�
 conflicts — противоречия между группами из разных частей; side_a и side_b — id групп каждой стороны.
 {_GROUP_RULES}
 
-{O.prompt(consensus=O.part("consensus"))}"""
+{ONTOLOGY}
+{ONT_CONSENSUS}"""
 GROUP_MERGE_SCHEMA = obj({"merge": arr(IDS), "conflicts": arr(_CONFLICT)})
 
 # ------------------------------------------------------------------- synth ---
-THESIS_KEYS = ["subsection_title", "statement", "direction", "strength_phrase", "intervention",
-               "evidence_backed_core", "expert_additions", "quality_criterion"]
 SYNTH_SYSTEM = f"""Ты составляешь тезисы-рекомендации (recommendation_thesis онтологии) для КР Минздрава РФ (приказ № 103н) строго по переданным группам доказательств. На каждую группу — один тезис с её group_id.
 Поля udd, uur, strength_phrase, consensus и evidence_refs заполняет система по правилам приказа — их не выводи. Ты пишешь body — текст тезиса без вводной фразы, система соберёт statement = strength_phrase + body.
 Правила:
@@ -253,20 +436,22 @@ SYNTH_SYSTEM = f"""Ты составляешь тезисы-рекомендац
 8. Пиши на русском медицинском языке, без аббревиатур, которых нет в доказательствах.
 9. Если по группе нельзя сформулировать практический тезис (только описание или статистика без вывода) — insufficient=true, body — причина.
 
-{O.prompt(recommendation_thesis=O.part("recommendation_thesis", THESIS_KEYS))}"""
-
-_THESIS = O.fields("recommendation_thesis", ["subsection_title", "direction", "evidence_backed_core",
-                                             "expert_additions"])
-_THESIS["expert_additions"]["items"]["required"] = ["claim", "basis", "refs"]
+{ONTOLOGY}
+{ONT_THESIS}"""
 SYNTH_SCHEMA = obj({"theses": arr(obj({
     "group_id": STR,
-    "insufficient": {"type": "boolean"},
+    "insufficient": BOOL,
     "body": STR,
     "body_genitive": STR,
     "comment": STR,
-    **_THESIS,
-    "intervention": obj(O.fields("intervention", ["action", "target_population", "comparator", "outcome", "mnn"])),
-    "quality_criterion": obj(O.fields("quality_criterion", ["is_criterion", "criterion_text", "measurable"])),
+    "subsection_title": STR,
+    "direction": enum(["positive", "negative"]),
+    "evidence_backed_core": STR,
+    "expert_additions": arr(obj({"claim": STR,
+                                 "basis": enum(["expert_consensus", "evidence+expert", "guideline_cross_ref"]),
+                                 "refs": IDS})),
+    "intervention": obj({"action": STR, "target_population": STR, "comparator": STR, "outcome": STR, "mnn": STR}),
+    "quality_criterion": obj({"is_criterion": BOOL, "criterion_text": STR, "measurable": BOOL}),
 }))})
 
 # --------------------------------------------------------------- narrative ---
@@ -276,8 +461,8 @@ NARRATIVE_SYSTEM = """Ты пишешь текст описательного р
 section — описательный раздел (1.1–1.6 или 7), к которому относится абзац; обычно текущий. fact_ids — id доказательств абзаца. insufficient=true, если по ним нельзя написать содержательный текст."""
 NARRATIVE_SCHEMA = obj({"paragraphs": arr(obj({
     "topic": STR,
-    "insufficient": {"type": "boolean"},
-    "section": {"type": "string", "enum": list(NARRATIVE_SECTIONS)},
+    "insufficient": BOOL,
+    "section": enum(NARRATIVE_SECTIONS),
     "paragraph": STR,
     "fact_ids": IDS,
 }))})

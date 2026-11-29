@@ -8,16 +8,16 @@ import traceback
 import uuid
 
 from . import db
-from .classify import classify_project
 from .config import SETTINGS
 from .extract import extract_biblio, extract_document
 from .groups import group_project
 from .llm import CallCtx, LLMError
 from .resolve import resolve_project
+from .section_check import check_sections
 from .synth import build_kr
 from .verify import verify_cards
 
-STAGES = ["extract", "verify", "classify", "group", "resolve", "kr"]
+STAGES = ["extract", "verify", "sections", "group", "resolve", "kr"]
 _tasks: set[asyncio.Task] = set()  # ссылки на фоновые прогоны, чтобы их не собрал сборщик мусора
 
 
@@ -149,9 +149,11 @@ async def run_project(project_id: str, doc_ids: list[str] | None = None, only_fa
         if "verify" in stages:
             _progress(run_id, "verify", "Проверка фактов")
             await verify_cards(project_id, ctx, use_judge=use_judge)
-        if "classify" in stages:
-            _progress(run_id, "classify", "Определение разделов КР")
-            await classify_project(project, ctx)
+        if "sections" in stages:
+            _progress(run_id, "sections", "Проверка разделов КР")
+            await check_sections(project, ctx)
+            _progress(run_id, "sections", "Глава спорная: {}".format(
+                _count("SELECT COUNT(*) n FROM cards WHERE project_id=? AND section_check IS NOT NULL", project_id)))
         if "group" in stages:
             _progress(run_id, "group", "Группировка фактов")
             await group_project(project_id, ctx)
