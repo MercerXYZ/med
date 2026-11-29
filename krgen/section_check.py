@@ -46,4 +46,8 @@ async def _check(project: dict, part: list[tuple[str, dict]], ctx: CallCtx) -> N
 async def check_sections(project: dict, ctx: CallCtx) -> None:
     # пачки внутри документа: новая статья не сбивает кэш ответов по уже обработанным
     parts = [fs[i:i + BATCH] for fs in _facts_by_doc(project["id"]).values() for i in range(0, len(fs), BATCH)]
+    checked = {i for part in parts for i, _ in part}
+    for r in db.q("SELECT id FROM cards WHERE project_id=? AND section_check IS NOT NULL", [project["id"]]):
+        if r["id"] not in checked:
+            db.update("cards", r["id"], section_check=None)  # факт выпал из проверки (отклонён, вне темы)
     await asyncio.gather(*(_check(project, p, ctx) for p in parts))

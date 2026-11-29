@@ -118,9 +118,9 @@ def add_document(project_id: str, src: Path, original_name: str | None = None) -
 TABLE_CAPTION = re.compile(r"^\s*(table|tab\.|таблица)\s*\d+", re.I)
 FIGURE_CAPTION = re.compile(r"^\s*(fig\.|figure|рис\.|рисунок)\s*\d+", re.I)
 KNOWN_HEADING = re.compile(
-    r"^(\d+(\.\d+)*\.?\s+)?(abstract|summary|introduction|background|(materials?|patients|subjects) and methods|"
-    r"methods?|results|discussion|conclusions?|limitations|аннотация|резюме|введение|материалы? и методы|методы|"
-    r"результаты|обсуждение|заключение|выводы)\b", re.I)
+    r"(\d+(\.\d+)*\.?\s+)?(abstract|summary|introduction|background|(materials?|patients|subjects) and methods|"
+    r"methods( and materials)?|results|discussion|conclusions?|limitations|аннотация|резюме|введение|"
+    r"материалы? и методы|методы|результаты|обсуждение|заключение|выводы)\s*:?", re.I)
 SENTENCE_END = (".", "!", "?", ":", ";", ")", "»", '"', "”")
 
 
@@ -179,7 +179,7 @@ def _heading_level(text: str, line: dict, body: tuple, first_page: bool) -> int:
     body_font, body_size = body
     if not first_page and line["size"] >= body_size + 3:
         return 1
-    if len(text) <= 40 and KNOWN_HEADING.match(text):
+    if KNOWN_HEADING.fullmatch(text):
         return 2
     # жирный другим шрифтом и не мельче текста (мелкие жирные строки — подписи на рисунках)
     bold = line["bold"] and line["font"] != body_font and line["size"] >= body_size - 0.6
@@ -218,12 +218,18 @@ def split_document(doc: dict) -> tuple[list[dict], list[dict]]:
             if TABLE_CAPTION.match(text):
                 has_table = True
                 continue
-            if any(rect.intersects(b) for b in boxes) or _is_table_cells(text):
+            if any(rect.intersects(b) for b in boxes):
                 continue
             # заголовок — первая строка блока (номер раздела бывает отдельной строкой); дальше может идти текст
             n = 2 if len(lines) > 1 and re.fullmatch(r"\s*\d+(\.\d+)*\.?\s*", lines[0]["text"]) else 1
             title = " ".join(line["text"].strip() for line in lines[:n]).rstrip(":")
             level = 0 if edge else _heading_level(title, lines[n - 1], body, no == 1)
+            if not level and not edge and len(lines) <= n + 2 and len(text) <= 80:
+                # короткий блок в 2–3 строки целиком — заголовок в несколько строк («Materials and / Methods»)
+                n, title = len(lines), " ".join(line["text"].strip() for line in lines).rstrip(":")
+                level = _heading_level(title, lines[-1], body, no == 1)
+            if not level and _is_table_cells(text):
+                continue
             if key(text) in headers and level != 1:
                 continue  # колонтитул; название главы в колонтитуле повторяется, но крупно оно только в начале главы
             if level == 1:  # название главы бывает в две-три строки того же шрифта
