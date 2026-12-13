@@ -8,3 +8,4 @@ python-docx>=1.1
 jsonschema>=4.20
 scipy>=1.11
 numpy>=1.26
+fastembed>=0.9

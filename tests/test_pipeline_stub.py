@@ -34,16 +34,16 @@ def check(name: str, ok, detail="") -> bool:
 
 TITLES = {"A": ("Open fractures of long bones: antibiotic prophylaxis consensus", 2019, "rct"),
           "B": ("Fractures of the distal end of the radius treated by internal fixation", 1996, "cohort")}
-# раздел, субъект, отрицание, возраст, формулировка, вердикт рецензента
+# раздел, субъект, отрицание, возраст, формулировка, вердикт рецензента[, пересказ чужой работы]
 CLAIMS = {
     "A": [("3.2", "антибиотикопрофилактика", False, "adults",
            "Антибиотикопрофилактика снижает риск ранней инфекции у взрослых с открытыми переломами", "supported"),
           ("3.2", "антибиотикопрофилактика", False, "adults",
            "Раннее начало антибиотикопрофилактики уменьшает частоту инфекции у взрослых", "supported"),
           ("3.1", "гипсовая иммобилизация", False, "adults",
-           "Гипсовая иммобилизация улучшает функциональный исход у взрослых", "supported"),
-          ("3.1", "гипсовая иммобилизация", True, "adults",
-           "Гипсовая иммобилизация не улучшает функциональный исход у взрослых", "supported"),
+           "Гипсовая иммобилизация улучшает функциональный исход у взрослых", "supported", True),
+          ("2.4", "рентгенография", False, "adults",
+           "Рентгенография выявляет внутрисуставной характер перелома у взрослых", "supported"),
           ("1.3", "", False, "unspecified",
            "Открытые переломы длинных костей часто осложняются инфекцией", "supported"),
           ("3.2", "местные антибиотики", False, "adults",
@@ -54,14 +54,13 @@ CLAIMS = {
            "Переломы дистального отдела лучевой кости часто встречаются у пожилых женщин", "supported"),
           ("2.4", "рентгенография", False, "adults",
            "Рентгенография позволяет оценить смещение отломков у взрослых", "supported"),
-          ("2.4", "рентгенография", False, "adults",
-           "Рентгенография выявляет внутрисуставной характер перелома у взрослых", "supported"),
+          ("3.1", "гипсовая иммобилизация", True, "adults",
+           "Гипсовая иммобилизация не улучшает функциональный исход у взрослых", "supported", True),
           ("3.1", "гипсовая иммобилизация", False, "children",
            "Гипсовая иммобилизация эффективна у детей при переломах без смещения", "supported")],
 }
 SPEC = {c[4]: c for cs in CLAIMS.values() for c in cs}
 FIRST: dict[str, str] = {}      # начало первой страницы → роль документа
-GROUP_KEY: dict[str, tuple] = {}  # формулировка группы → (вмешательство, направление, возраст)
 STATE = {"delay": 0.0, "calls": 0, "table_claim": False}
 FIRST_PARAGRAPH: dict[str, str] = {}  # id документа → текст его первой главы
 
@@ -111,12 +110,12 @@ def a_extract(prompt):
                 seen.add(line)
                 cands.append((pg["page_no"], line))
     claims = []
-    for k, (sec, subj, neg, age, stmt, _) in enumerate(CLAIMS[role]):
+    for k, (sec, subj, neg, age, stmt, *rest) in enumerate(CLAIMS[role]):
         page, quote = cands[(2 * k) % len(cands)]
         c = dict(paragraph=1, quote=quote, page=page, statement_ru=stmt, subject=subj, predicate="влияет на", object="исход",
                  negation=neg, population="дети" if age == "children" else "взрослые пациенты", age_group=age,
-                 conditions="", dose="", timing="", topic_relevance="direct", secondary_citation=False,
-                 kr_section=sec)
+                 conditions="", dose="", timing="", topic_relevance="direct",
+                 secondary_citation=len(rest) > 1 and rest[1], kr_section=sec)
         if not sec.startswith("1"):
             c["intervention_type"] = "diagnostic" if sec.startswith("2") else "therapeutic"
         claims.append(c)
@@ -153,17 +152,6 @@ def a_judge(prompt):
     return {"results": out}
 
 
-def _statement(key: tuple) -> str:
-    subj, neg, age = key
-    st = f"{subj or 'Сведения о заболевании'}: {'неэффективно' if neg else 'эффективно'} ({age})"
-    GROUP_KEY[st] = key
-    return st
-
-
-def _opposite(k1: tuple, k2: tuple) -> bool:
-    return k1[0] == k2[0] and k1[2] == k2[2] and k1[1] != k2[1]
-
-
 DISPUTED = "Местные антибиотики дополняют системную профилактику у взрослых"
 
 
@@ -174,31 +162,6 @@ def a_section_check(prompt):
         out.append(dict(id=it["id"], section="3.3" if disputed else it["kr_section"],
                          reason="Антибиотики — раздел 3.3" if disputed else ""))
     return {"results": out}
-
-
-def a_group(prompt):
-    buckets: dict[tuple, list[str]] = {}
-    for it in _json_after(prompt, "Факты:\n"):
-        buckets.setdefault((it.get("subject", ""), it["negation"], it["age_group"]), []).append(it["id"])
-    groups = [dict(statement=_statement(k), card_ids=ids) for k, ids in buckets.items()]
-    conflicts = [dict(side_a=buckets[k1], side_b=buckets[k2], kind="direction",
-                      description=f"Противоположные выводы: {k1[0]}")
-                 for k1 in buckets for k2 in buckets if not k1[1] and _opposite(k1, k2)]
-    return {"groups": groups, "conflicts": conflicts}
-
-
-def a_group_merge(prompt):
-    items = _json_after(prompt, "Группы:\n")
-    # группа из одного факта собрана без модели: её формулировка — формулировка факта
-    key = {it["id"]: GROUP_KEY.get(it["statement"]) or tuple(SPEC[it["statement"]][1:4]) for it in items}
-    buckets: dict[tuple, list[dict]] = {}
-    for it in items:
-        buckets.setdefault(key[it["id"]], []).append(it)
-    merge = [[x["id"] for x in b] for b in buckets.values() if len({x["part"] for x in b}) > 1]
-    conflicts = [dict(side_a=[x["id"]], side_b=[y["id"]], kind="direction", description="Расхождение между частями")
-                 for x in items for y in items
-                 if x["part"] != y["part"] and not key[x["id"]][1] and _opposite(key[x["id"]], key[y["id"]])]
-    return {"merge": merge, "conflicts": conflicts}
 
 
 def a_synth(prompt):
@@ -233,8 +196,17 @@ def a_narrative(prompt):
 
 
 ANSWERS = dict(biblio=a_biblio, extract=a_extract, table=a_table, judge=a_judge, section_check=a_section_check,
-               group=a_group,
-               group_merge=a_group_merge, synth=a_synth, narrative=a_narrative)
+               synth=a_synth, narrative=a_narrative)
+TOPICS: dict[str, int] = {}
+
+
+def fake_vectors(texts: list[str]):
+    """Эмбеддинги без модели: одинаковая тема — один и тот же вектор, разные темы — ортогональные."""
+    import numpy as np
+    out = np.zeros((len(texts), 32), dtype=np.float32)
+    for k, t in enumerate(texts):
+        out[k, TOPICS.setdefault(t, len(TOPICS))] = 1.0
+    return out
 
 
 async def fake_call_json(purpose, system, prompt, schema, ctx, image=None):
@@ -262,6 +234,9 @@ def patch_model():
     import importlib
     for name in ("extract", "verify", "section_check", "groups", "synth", "pipeline", "server"):
         importlib.import_module("krgen." + name)
+    from krgen import embed, groups
+    embed.vectors = fake_vectors
+    groups.topic_text = lambda c: c.get("subject") or ""
     for name, mod in list(sys.modules.items()):
         if name.startswith("krgen.") and hasattr(mod, "call_json"):
             mod.call_json = fake_call_json
@@ -314,15 +289,14 @@ def part_ontology() -> None:
 
     parts = {"ONT_SOURCE": part("source"),
              "ONT_EVIDENCE": part("evidence_unit", ["subject", "predicate", "object", "negation", "intervention_type"]),
-             "ONT_SECTIONS": part("kr_section_enum"), "ONT_CONSENSUS": part("consensus"),
+             "ONT_SECTIONS": part("kr_section_enum"),
              "ONT_THESIS": part("recommendation_thesis", ["subsection_title", "statement", "direction",
                                                           "strength_phrase", "intervention", "evidence_backed_core",
                                                           "expert_additions", "quality_criterion"])}
     check("куски онтологии в промптах совпадают с kr_recommendation.schema.json",
           all(json.loads(getattr(P, k)) == v for k, v in parts.items()))
     used = {"BIBLIO_SYSTEM": ["ONT_SOURCE"], "JUDGE_SYSTEM": ["ONT_EVIDENCE"],
-            "SECTION_CHECK_SYSTEM": ["ONT_SECTIONS"], "GROUP_SYSTEM": ["ONT_CONSENSUS"],
-            "GROUP_MERGE_SYSTEM": ["ONT_CONSENSUS"], "SYNTH_SYSTEM": ["ONT_THESIS"]}
+            "SECTION_CHECK_SYSTEM": ["ONT_SECTIONS"], "SYNTH_SYSTEM": ["ONT_THESIS"]}
     check("каждый этап получает в промпт свою часть онтологии",
           all(getattr(P, o) in getattr(P, k) for k, os_ in used.items() for o in os_))
     check("извлечение получает онтологию целиком",
@@ -348,7 +322,6 @@ def part_pipeline() -> str:
     from krgen.groups import group_statement, live_facts
     from krgen.pdf_ingest import add_document
 
-    SETTINGS.cluster_batch = 2  # несколько пачек в разделе — проверяется и проход group_merge
     p = projects.create_project("Переломы дистального отдела костей предплечья", "mixed",
                                 ["S52.5", "S52.6"], "Тестовая организация")
     pid = p["id"]
@@ -385,28 +358,33 @@ def part_pipeline() -> str:
     stmt_id = {f["statement_ru"]: i for i, f in live.items()}
 
     groups = db.q("SELECT * FROM fact_groups WHERE project_id=?", [pid])
-    check("группы созданы", len(groups) == 7, [(g["section"], len(g["card_ids"])) for g in groups])
+    check("группы созданы", len(groups) == 6, [(g["section"], len(g["card_ids"])) for g in groups])
     check("у групп есть формулировки", all(group_statement(g) for g in groups))
-    check("есть группа из нескольких фактов", any(len(g["card_ids"]) > 1 for g in groups))
-    check("группа не смешивает направления",
-          all(len({live[i]["negation"] for i in g["card_ids"] if i in live}) == 1 for g in groups))
-    abx = {stmt_id[c[4]] for c in CLAIMS["A"][:2]}
-    check("одинаковые факты из разных пачек слиты", any(set(g["card_ids"]) == abx for g in groups),
-          [g["card_ids"] for g in groups if g["section"] == "3.2"])
+    check("факты одной публикации не попадают в одну группу",
+          all(len({live[i]["_src"] for i in g["card_ids"]}) == len(g["card_ids"]) for g in groups))
+    check("взрослые и дети — разные группы",
+          all(not {"adults", "children"} <= {live[i]["age_group"] for i in g["card_ids"]} for g in groups))
+    b_neg = stmt_id[CLAIMS["B"][0][4]]
+    abx_group = next(g for g in groups if b_neg in g["card_ids"])
+    check("тема из разных публикаций — одна группа, выводы в ней могут различаться",
+          len(abx_group["card_ids"]) == 2 and len({live[i]["negation"] for i in abx_group["card_ids"]}) == 2,
+          abx_group["card_ids"])
+    check("косинусная близость фактов в описании группы",
+          abx_group["stats"]["docs"] == 2 and abx_group["stats"]["min"] == 1.0 and len(abx_group["stats"]["far"]) == 2,
+          abx_group["stats"])
 
     cfs = db.q("SELECT * FROM conflicts WHERE project_id=?", [pid])
-    check("противоречия найдены", len(cfs) >= 2, len(cfs))
-    check("у противоречий есть стороны", all(c["side_a"] and c["side_b"] for c in cfs))
+    check("противоречия внутри групп: сторона «да» и сторона «нет»", len(cfs) == 2 and all(
+        not any(live[i]["negation"] for i in c["side_a"]) and all(live[i]["negation"] for i in c["side_b"])
+        for c in cfs), [(c["side_a"], c["side_b"]) for c in cfs])
     rule_ok = all((c["decision"], c["reason"]) == resolve.decide(c["side_a"], c["side_b"], c["section"], live, c["kind"])
                   for c in cfs if c["decided_by"] != "expert")
     check("решения по правилам", rule_ok, [(c["section"], c["decision"], c["reason"]) for c in cfs])
-    b_neg = stmt_id[CLAIMS["B"][0][4]]
-    cast = {stmt_id[CLAIMS["A"][2][4]], stmt_id[CLAIMS["A"][3][4]]}
-    abx_cf = [c for c in cfs if b_neg in c["side_a"] + c["side_b"]]
+    cast = {stmt_id[CLAIMS["A"][2][4]], stmt_id[CLAIMS["B"][3][4]]}
+    abx_cf = [c for c in cfs if b_neg in c["side_b"]]
     cast_cf = [c for c in cfs if set(c["side_a"] + c["side_b"]) == cast]
-    check("УДД 2 против 3 → сильная сторона", abx_cf and all(
-        c["decision"] == ("prefer_b" if b_neg in c["side_a"] else "prefer_a") for c in abx_cf),
-        [(c["decision"], c["reason"]) for c in abx_cf])
+    check("УДД 2 против 3 → сильная сторона", len(abx_cf) == 1 and abx_cf[0]["decision"] == "prefer_a",
+          [(c["decision"], c["reason"]) for c in abx_cf])
     check("равные доказательства → решение не принято", len(cast_cf) == 1 and cast_cf[0]["decision"] is None,
           [(c["decision"], c["reason"]) for c in cast_cf])
     excl = resolve.excluded_fact_ids(pid)
@@ -416,7 +394,7 @@ def part_pipeline() -> str:
     items = kr_items(m)
     theses = [i for i in items if i["type"] == "thesis"]
     texts = [i for i in items if i["type"] == "text"]
-    check("КР: тезисы и абзацы", len(theses) == 3 and len(texts) == 1, (len(theses), len(texts)))
+    check("КР: тезисы и абзацы", len(theses) == 4 and len(texts) == 1, (len(theses), len(texts)))
     check("КР: факты проигравших сторон не используются", not ({f for i in items for f in i["fact_ids"]} & excl))
     check("КР: тезис со ссылками и уровнями", all(t["refs"] and t["udd"] and t["uur"] and t["grade"] for t in theses),
           [(t["udd"], t["uur"], t["refs"]) for t in theses])
@@ -453,7 +431,7 @@ def part_pipeline() -> str:
     snap = TMP / "snapshots" / rid
     check("снимок прогона", all((snap / f).exists() for f in ("draft.docx", "draft.md", "export.json", "summary.json")))
     summ = json.loads((snap / "summary.json").read_text(encoding="utf-8"))
-    check("сводка снимка", summ["n_facts"] == n_claims and summ["n_groups"] == 7 and summ["n_theses"] == 3
+    check("сводка снимка", summ["n_facts"] == n_claims and summ["n_groups"] == 6 and summ["n_theses"] == 4
           and summ["calls"] > 0 and summ["n_conflicts_open"] == 1, summ)
 
     # решения эксперта и пересборка КР
@@ -462,7 +440,6 @@ def part_pipeline() -> str:
     check("решение эксперта сохранено", db.q1("SELECT decision, decided_by FROM conflicts WHERE id=?", [cid])
           == dict(decision="keep_both", decided_by="expert"))
     check("КР устарела после решения", projects.kr_is_stale(pid))
-    abx_group = next(g for g in groups if set(g["card_ids"]) == abx)
     projects.edit_group(abx_group["id"], statement="Антибиотикопрофилактика при открытых переломах у взрослых")
     child = next(g for g in groups if stmt_id[CLAIMS["B"][4][4]] in g["card_ids"])
     projects.edit_group(child["id"], excluded=True)
@@ -480,8 +457,8 @@ def part_pipeline() -> str:
     used2 = {f for i in items2 for f in i["fact_ids"]}
     check("КР после решений: оба факта противоречия вошли", cast <= used2 and len(th2) == 4, (len(th2), cast - used2))
     check("исключённая группа не вошла в КР", stmt_id[CLAIMS["B"][4][4]] not in used2)
-    check("тезис с отрицательным выводом", any(t["phrase"].startswith("Не рекомендуется") for t in th2),
-          [t["phrase"] for t in th2])
+    check("«оставить оба»: один тезис по теме с обеими сторонами", any(cast <= set(t["fact_ids"]) for t in th2),
+          [t["fact_ids"] for t in th2])
     # повторная группировка сохраняет правки эксперта
     asyncio.run(pipeline.run_project(pid, stages=["group", "resolve", "kr"]))
     g3 = db.q1("SELECT * FROM fact_groups WHERE id=?", [abx_group["id"]])
@@ -600,8 +577,9 @@ def part_api(pid: str) -> None:
         r = c.get(f"/api/projects/{pid}/groups")
         gs = r.json()
         flat = [g for s in gs["sections"] for g in s["groups"]]
-        check("GET groups", r.status_code == 200 and len(flat) == 7 and all(set(g) >= {
-            "id", "statement", "auto_statement", "edited", "excluded", "n_facts", "n_sources", "in_conflict", "facts"}
+        check("GET groups", r.status_code == 200 and len(flat) == 6 and all(set(g) >= {
+            "id", "statement", "auto_statement", "edited", "excluded", "n_facts", "n_sources", "in_conflict", "facts",
+            "stats"}
             for g in flat) and all(set(s) >= {"section", "title", "groups"} for s in gs["sections"])
             and any(g["edited"] for g in flat) and any(g["excluded"] for g in flat), len(flat))
         gid = next(g["id"] for g in flat if g["n_facts"] == 2 and g["section"] == "2.4")
@@ -723,13 +701,12 @@ def part_regressions(pid: str) -> None:
 
     # у утверждённого тезиса обновляются доказательства после смены решения по противоречию
     stmt = {f["statement_ru"]: i for i, f in live_facts(pid).items()}
-    abx = {stmt[x[4]] for x in CLAIMS["A"][:2]}
     b_neg = stmt[CLAIMS["B"][0][4]]
-    g = next(g for g in db.q("SELECT * FROM fact_groups WHERE project_id=?", [pid]) if set(g["card_ids"]) == abx)
+    g = next(g for g in db.q("SELECT * FROM fact_groups WHERE project_id=?", [pid]) if b_neg in g["card_ids"])
     for cf in db.q("SELECT id, side_a, side_b FROM conflicts WHERE project_id=?", [pid]):
-        if set(cf["side_a"] + cf["side_b"]) & (abx | {b_neg}):
+        if b_neg in cf["side_a"] + cf["side_b"]:
             projects.decide_conflict(cf["id"], "keep_both")
-    a1 = sorted(abx)[0]
+    a1 = next(i for i in g["card_ids"] if i != b_neg)
     db.upsert("conflicts", dict(id="cf_test", project_id=pid, section="3.2", side_a=[a1], side_b=[b_neg],
                                 kind="direction", description="", created_at=time.time()))
     projects.decide_conflict("cf_test", "prefer_b")

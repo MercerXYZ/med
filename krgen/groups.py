@@ -1,17 +1,21 @@
-"""Группировка доказательств внутри раздела КР и поиск противоречий."""
+"""Группы фактов по теме и противоречия внутри групп. Без модели: на тех же данных результат всегда одинаковый.
+Группа — факты разных публикаций об одном и том же (одно вмешательство или один аспект заболевания у тех же
+пациентов); вывод и числа у них могут различаться. Близость — косинус эмбеддингов (embed.py)."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import re
 import time
+from collections import defaultdict
 
-from . import db, prompts as P
+import numpy as np
+from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.spatial.distance import squareform
+
+from . import db, embed, prompts as P
 from .config import SETTINGS
-from .llm import CallCtx, LLMError, call_json
-
-MERGE_BATCH = 70  # групп на один запрос group_merge
+from .llm import CallCtx
 
 
 def source_key(doc_id: str, biblio: dict) -> str:
@@ -42,6 +46,25 @@ def live_facts(project_id: str) -> dict[str, dict]:
     return out
 
 
+def topic_text(c: dict) -> str:
+    """Текст для эмбеддинга: о чём факт (субъект и пациенты), без вывода и чисел."""
+    return f"{c.get('subject') or ''}; {c.get('population') or ''}"
+
+
+STOP = {"при", "для", "без", "или", "после", "перед", "через", "его", "её", "the", "and", "of"}
+
+
+def _stems(text: str) -> set[str]:
+    """Основы слов: первые 5 букв (дексаметазон и декстрометорфан различаются, «гипса» и «гипсом» — нет)."""
+    return {w[:5] for w in re.findall(r"[a-zа-яё0-9]+", text.lower()) if len(w) > 2 and w not in STOP}
+
+
+def subject_overlap(a: str, b: str) -> float:
+    """Доля общих основ слов субъекта (от более короткого); если субъекта нет, условие не применяется."""
+    sa, sb = _stems(a), _stems(b)
+    return len(sa & sb) / min(len(sa), len(sb)) if sa and sb else 1.0
+
+
 def group_statement(row: dict) -> str:
     return (row.get("override") or {}).get("statement") or row.get("statement") or ""
 
@@ -54,98 +77,63 @@ def conflict_id(side_a: list[str], side_b: list[str]) -> str:
     return "cf_" + hashlib.sha1((",".join(side_a) + "|" + ",".join(side_b)).encode()).hexdigest()[:10]
 
 
-def _mixed(ids: list[str], facts: dict) -> tuple[bool, bool]:
-    """В одной группе не бывает взрослых вместе с детьми и разных направлений вывода."""
-    ages = {facts[i].get("age_group") for i in ids}
-    return {"adults", "children"} <= ages, len({bool(facts[i].get("negation")) for i in ids}) > 1
+def _cluster(ids: list[str], facts: dict, vec: dict) -> list[dict]:
+    """Иерархическая кластеризация с полной связью (complete linkage): в группе каждая пара фактов не дальше
+    порога и с общими словами субъекта. Факты одной публикации и пара «взрослые — дети» в одну группу
+    не попадают никогда."""
+    if len(ids) == 1:
+        return [_group(ids, facts, np.ones((1, 1)))]
+    m = np.array([vec[i] for i in ids])
+    sim = np.clip(m @ m.T, -1, 1)
+    src = np.array([facts[i]["_src"] for i in ids])
+    age = np.array([facts[i].get("age_group") or "" for i in ids])
+    forbidden = (src[:, None] == src[None, :]) | ((age[:, None] == "adults") & (age[None, :] == "children"))
+    subj = [facts[i].get("subject") or "" for i in ids]
+    for a in range(len(ids)):
+        for b in range(a + 1, len(ids)):
+            if not forbidden[a, b] and sim[a, b] >= SETTINGS.group_threshold \
+                    and subject_overlap(subj[a], subj[b]) < SETTINGS.group_subject_overlap:
+                forbidden[a, b] = True
+    dist = np.where(forbidden | forbidden.T, 2.0, 1.0 - sim)
+    np.fill_diagonal(dist, 0.0)
+    labels = fcluster(linkage(squareform(dist, checks=False), method="complete"),
+                      t=1.0 - SETTINGS.group_threshold, criterion="distance")
+    members = defaultdict(list)
+    for k, label in enumerate(labels):
+        members[label].append(k)
+    return sorted((_group([ids[k] for k in ks], facts, sim[np.ix_(ks, ks)]) for ks in members.values()),
+                  key=lambda g: g["ids"][0])
 
 
-def _split(ids: list[str], statement: str, facts: dict) -> list[dict]:
-    bad_age, bad_dir = _mixed(ids, facts)
-    if not (bad_age or bad_dir):
-        return [dict(ids=ids, statement=statement or facts[ids[0]]["statement_ru"])]
-    parts: dict[tuple, list[str]] = {}
-    for i in ids:
-        key = (facts[i].get("age_group") if bad_age else "", bool(facts[i].get("negation")) if bad_dir else False)
-        parts.setdefault(key, []).append(i)
-    return [dict(ids=p, statement=facts[p[0]]["statement_ru"]) for p in parts.values()]
+def _group(ids: list[str], facts: dict, sim: np.ndarray) -> dict:
+    """Формулировка группы — факт, ближе всех к остальным (медоида); близость пар — в описании группы."""
+    n = len(ids)
+    if n == 1:
+        stats = dict(docs=1)
+    else:
+        pairs = sim[np.triu_indices(n, 1)]
+        far = np.unravel_index(np.argmin(sim + 2 * np.eye(n)), sim.shape)
+        stats = dict(docs=n, mean=round(float(pairs.mean()), 3), min=round(float(pairs.min()), 3),
+                     far=[ids[far[0]], ids[far[1]]])
+    medoid = ids[int(np.argmax(sim.sum(axis=1)))]
+    return dict(ids=ids, statement=facts[medoid].get("statement_ru") or "", stats=stats)
 
 
-def _conflict(cf: dict, allowed: set[str]) -> dict | None:
-    a = [i for i in dict.fromkeys(cf["side_a"]) if i in allowed]
-    b = [i for i in dict.fromkeys(cf["side_b"]) if i in allowed and i not in a]
-    if a and b:
-        return dict(side_a=a, side_b=b, kind=cf["kind"], description=cf["description"].strip())
-    return None
-
-
-def _fact_item(i: str, c: dict) -> dict:
-    keys = ("statement_ru", "subject", "predicate", "object", "negation", "population", "age_group", "dose", "timing")
-    return {"id": i, **{k: c[k] for k in keys if c.get(k) not in (None, "")}}
-
-
-async def _group_part(section: str, part: list[str], facts: dict, ctx: CallCtx) -> tuple[list, list]:
-    if len(part) == 1:
-        return [dict(ids=part, statement=facts[part[0]]["statement_ru"])], []
-    prompt = (f"Раздел КР {section} «{P.SECTIONS[section]}». Факты:\n"
-              + json.dumps([_fact_item(i, facts[i]) for i in part], ensure_ascii=False, indent=0))
-    res = await call_json("group", P.GROUP_SYSTEM, prompt, P.GROUP_SCHEMA, ctx)
-    allowed, used, groups = set(part), set(), []
-    for g in res["groups"]:
-        ids = [i for i in dict.fromkeys(g["card_ids"]) if i in allowed and i not in used]
-        if ids:
-            used.update(ids)
-            groups += _split(ids, g["statement"].strip(), facts)
-    groups += [dict(ids=[i], statement=facts[i]["statement_ru"]) for i in part if i not in used]
-    conflicts = [c for c in (_conflict(cf, allowed) for cf in res["conflicts"]) if c]
-    return groups, conflicts
-
-
-async def _merge_parts(section: str, groups: list[dict], facts: dict, ctx: CallCtx) -> tuple[list, list]:
-    """Слияние одинаковых групп из разных частей раздела."""
-    by_id = {group_id(g["ids"]): g for g in groups}
-    order = sorted(by_id, key=lambda gid: ((facts[by_id[gid]["ids"][0]].get("subject") or "").lower(), gid))
-    batches = [order[i:i + MERGE_BATCH] for i in range(0, len(order), MERGE_BATCH)]
-
-    async def call(batch):
-        items = [dict(id=gid, statement=by_id[gid]["statement"][:300], part=by_id[gid]["part"] + 1) for gid in batch]
-        prompt = (f"Раздел КР {section} «{P.SECTIONS[section]}». Группы:\n"
-                  + json.dumps(items, ensure_ascii=False, indent=0))
-        return await call_json("group_merge", P.GROUP_MERGE_SYSTEM, prompt, P.GROUP_MERGE_SCHEMA, ctx)
-
-    results = await asyncio.gather(*(call(b) for b in batches))
-    dropped, conflicts = set(), []
-    for batch, res in zip(batches, results):
-        allowed = set(batch)
-        for lst in res["merge"]:
-            cand = [x for x in dict.fromkeys(lst) if x in allowed and x not in dropped]
-            if len(cand) < 2:
-                continue
-            head = by_id[cand[0]]
-            parts = {head["part"]}
-            for x in cand[1:]:  # внутри одной части решение уже принято
-                g = by_id[x]
-                if g["part"] not in parts and not any(_mixed(head["ids"] + g["ids"], facts)):
-                    head["ids"] = head["ids"] + g["ids"]
-                    parts.add(g["part"])
-                    dropped.add(x)
-        for cf in res["conflicts"]:
-            ga = [x for x in cf["side_a"] if x in allowed]
-            gb = [x for x in cf["side_b"] if x in allowed]
-            if len({by_id[x]["part"] for x in ga + gb}) < 2:
-                continue  # противоречия внутри части уже найдены
-            c = _conflict(dict(cf, side_a=[i for x in ga for i in by_id[x]["ids"]],
-                               side_b=[i for x in gb for i in by_id[x]["ids"]]), set(facts))
-            if c:
-                conflicts.append(c)
-    return [g for gid, g in by_id.items() if gid not in dropped], conflicts
+def _conflict(g: dict, facts: dict) -> dict | None:
+    """Противоречие внутри темы: часть доказательств говорит «да», часть — «нет» (negation онтологии)."""
+    yes = [i for i in g["ids"] if not facts[i].get("negation")]
+    no = [i for i in g["ids"] if facts[i].get("negation")]
+    if not yes or not no:
+        return None
+    return dict(side_a=yes, side_b=no, kind="direction",
+                description=f"В одной теме доказательства с противоположным выводом: «да» — {len(yes)}, «нет» — {len(no)}")
 
 
 def _store(project_id: str, section: str, groups: list[dict], conflicts: list[dict], run_id: str | None) -> None:
     """Записывает группы раздела; правки эксперта переносятся на группу с теми же фактами."""
     old = db.q("SELECT * FROM fact_groups WHERE project_id=? AND section=?", [project_id, section])
     rows = [dict(id=group_id(g["ids"]), project_id=project_id, section=section, statement=g["statement"],
-                 card_ids=g["ids"], override=None, excluded=0, run_id=run_id) for g in groups]
+                 card_ids=g["ids"], stats=g["stats"], override=None, excluded=0, run_id=run_id) for g in groups]
     # группа, где осталась хотя бы половина прежних фактов, сохраняет id и правки эксперта:
     # от id группы зависит id тезиса, поэтому тезис и его статус тоже сохраняются
     taken = set()
@@ -166,7 +154,7 @@ def _store(project_id: str, section: str, groups: list[dict], conflicts: list[di
         db.ex("DELETE FROM conflicts WHERE project_id=? AND section=? AND COALESCE(decided_by, '')!='expert'",
               [project_id, section])
         for cf in conflicts:
-            a, b = sorted([sorted(cf["side_a"]), sorted(cf["side_b"])])
+            a, b = sorted(cf["side_a"]), sorted(cf["side_b"])
             if any(set(a) <= x and set(b) <= y or set(a) <= y and set(b) <= x for x, y in expert):
                 continue
             db.upsert("conflicts", dict(id=conflict_id(a, b), project_id=project_id, section=section, side_a=a,
@@ -174,29 +162,21 @@ def _store(project_id: str, section: str, groups: list[dict], conflicts: list[di
                                         decided_by=None, reason="", run_id=run_id, created_at=time.time()))
 
 
-async def _group_section(project_id: str, section: str, facts: dict, ctx: CallCtx) -> None:
-    ids = sorted(facts, key=lambda i: ((facts[i].get("subject") or "").lower(), i))
-    n = SETTINGS.cluster_batch
-    parts = [ids[i:i + n] for i in range(0, len(ids), n)]
-    try:
-        results = await asyncio.gather(*(_group_part(section, p, facts, ctx) for p in parts))
-        groups, conflicts = [], []
-        for k, (gs, cfs) in enumerate(results):
-            groups += [dict(g, part=k) for g in gs]
-            conflicts += cfs
-        if len(parts) > 1:
-            groups, more = await _merge_parts(section, groups, facts, ctx)
-            conflicts += more
-    except LLMError:
-        return  # при сбое модели остаются прежние группы раздела
-    _store(project_id, section, groups, conflicts, ctx.run_id)
-
-
 async def group_project(project_id: str, ctx: CallCtx) -> None:
-    by_sec: dict[str, dict[str, dict]] = {}
-    for cid, c in live_facts(project_id).items():
-        by_sec.setdefault(c["kr_section"], {})[cid] = c
-    await asyncio.gather(*(_group_section(project_id, s, fs, ctx) for s, fs in by_sec.items()))
+    facts = live_facts(project_id)
+    ids = sorted(facts)
+    vec = dict(zip(ids, await asyncio.to_thread(embed.vectors, [topic_text(facts[i]) for i in ids]))) if ids else {}
+    # блок — раздел КР и тип вмешательства: сравниваются только факты одного блока
+    blocks: dict[tuple, list[str]] = defaultdict(list)
+    for i in ids:
+        blocks[(facts[i]["kr_section"], facts[i].get("intervention_type") or "")].append(i)
+    by_sec: dict[str, tuple[list, list]] = defaultdict(lambda: ([], []))
+    for (section, _), block in sorted(blocks.items()):
+        groups = _cluster(block, facts, vec)
+        by_sec[section][0].extend(groups)
+        by_sec[section][1].extend(c for c in (_conflict(g, facts) for g in groups) if c)
+    for section, (groups, conflicts) in by_sec.items():
+        _store(project_id, section, groups, conflicts, ctx.run_id)
     # разделы, где подтверждённых доказательств не осталось
     marks = ",".join("?" * len(by_sec))
     db.ex(f"DELETE FROM fact_groups WHERE project_id=? AND section NOT IN ({marks})", [project_id, *by_sec])

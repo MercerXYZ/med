@@ -41,9 +41,13 @@ CREATE TABLE IF NOT EXISTS cards(
   verification TEXT, status TEXT, user_status TEXT,
   run_id TEXT, created_at REAL, updated_at REAL);
 
+-- группа фактов по теме; stats — косинусная близость фактов группы (средняя, минимальная, самая далёкая пара)
 CREATE TABLE IF NOT EXISTS fact_groups(
   id TEXT PRIMARY KEY, project_id TEXT, section TEXT, statement TEXT,
-  card_ids TEXT, override TEXT, excluded INTEGER DEFAULT 0, run_id TEXT);
+  card_ids TEXT, stats TEXT, override TEXT, excluded INTEGER DEFAULT 0, run_id TEXT);
+
+-- эмбеддинг текста факта; key — хэш модели и текста
+CREATE TABLE IF NOT EXISTS embeddings(key TEXT PRIMARY KEY, vector BLOB);
 
 CREATE TABLE IF NOT EXISTS conflicts(
   id TEXT PRIMARY KEY, project_id TEXT, section TEXT, side_a TEXT, side_b TEXT,
@@ -78,7 +82,7 @@ CREATE INDEX IF NOT EXISTS ix_llm_run ON llm_calls(run_id);
 
 JSON_COLS = {"icd_codes", "meta", "biblio", "auto", "override", "pending_auto", "verification",
              "card_ids", "evidence_ids", "review_flags", "before", "after", "config", "progress", "log",
-             "side_a", "side_b", "section_check"}
+             "side_a", "side_b", "section_check", "stats"}
 
 
 def conn() -> sqlite3.Connection:

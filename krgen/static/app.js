@@ -1110,6 +1110,7 @@ function groupHtml(g) {
       <div class="g-meta">
         <span>${count(g.n_facts, "факт", "факта", "фактов")}</span>
         <span>${count(g.n_sources, "источник", "источника", "источников")}</span>
+        ${g.stats?.mean != null ? `<span title="Косинусная близость фактов группы: средняя и у самой далёкой пары">близость ${esc(fmtSim(g.stats.mean))}, мин. ${esc(fmtSim(g.stats.min))}</span>` : ""}
         ${g.n_in_kr !== g.n_facts && !g.excluded ? `<span>в КР: ${esc(g.n_in_kr)}</span>` : ""}
         ${g.edited ? `<span class="tag">изменено</span>` : ""}
         ${g.in_conflict ? `<span class="tag warn">есть противоречие</span>` : ""}
@@ -1120,6 +1121,8 @@ function groupHtml(g) {
     <label class="toggle"><input type="checkbox" data-change="excludeGroup" data-id="${esc(g.id)}"${g.excluded ? " checked" : ""}><span>Не включать в КР</span></label>
   </article>`;
 }
+
+const fmtSim = (v) => Number(v).toFixed(2).replace(".", ",");
 
 function groupFactHtml(f) {
   const meta = [f.filename, f.page && `с. ${f.page}`].filter(Boolean).join(", ");

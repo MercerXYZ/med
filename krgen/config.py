@@ -44,8 +44,12 @@ class Settings:
     quote_partial_threshold: float = 75.0
     judge_batch: int = 15
 
-    # фактов раздела на один запрос группировки
-    cluster_batch: int = 45
+    # группировка по теме: эмбеддинги (fastembed, ONNX); пара фактов — одна тема, если косинусная близость
+    # не ниже group_threshold и у субъектов общая доля основ слов не ниже group_subject_overlap
+    # (подобрано по разметке 222 пар: на отложенной трети точность 83%, полнота 40%)
+    embed_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    group_threshold: float = 0.66
+    group_subject_overlap: float = 0.67
 
     def to_json(self) -> dict:
         return asdict(self)

@@ -329,7 +329,7 @@ def _group_out(row: dict, ctx: dict) -> dict:
                for i in ids}
     return dict(id=row["id"], section=row["section"], statement=group_statement(row), auto_statement=row["statement"],
                 edited=bool(row["override"]), excluded=bool(row["excluded"]), n_facts=len(facts),
-                n_sources=len(sources), n_in_kr=sum(f["in_kr"] for f in facts),
+                n_sources=len(sources), n_in_kr=sum(f["in_kr"] for f in facts), stats=row["stats"] or {},
                 in_conflict=bool(set(ids) & ctx["open"]), facts=facts)
 
 
