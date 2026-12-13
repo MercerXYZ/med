@@ -5,5 +5,8 @@
   "min_paragraph_chars": 100,
   "quote_fuzzy_threshold": 90.0,
   "quote_partial_threshold": 75.0,
-  "judge_batch": 15
+  "judge_batch": 15,
+  "section_max_chars": 20000,
+  "group_threshold": 0.66,
+  "group_subject_overlap": 0.67
 }
