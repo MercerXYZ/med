@@ -30,12 +30,14 @@ class Settings:
     cli_path: str | None = field(default_factory=_default_cli)
     concurrency: int = int(os.environ.get("KRGEN_CONCURRENCY", "6"))
     max_retries: int = 2
-    call_timeout_s: int = 240
+    call_timeout_s: int = 600  # ответ по большой главе модель пишет несколько минут
     use_cache: bool = True
 
-    # разбиение документов: один запрос — один абзац; страница с таблицей — картинкой
+    # разбиение документов: один запрос — одна глава (большая — по частям); страница с таблицей — картинкой
     min_page_chars: int = 80        # меньше — страница без текстового слоя
     min_paragraph_chars: int = 100  # короче — заголовок или подпись, не абзац
+    section_max_chars: int = 20000  # больше — глава режется на части по подразделам и абзацам
+    repeat_threshold: float = 85.0  # сходство формулировок (%), выше — повтор одного утверждения в статье
 
     # проверка цитат: сходство в процентах
     quote_fuzzy_threshold: float = 90.0

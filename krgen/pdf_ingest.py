@@ -187,9 +187,9 @@ def _heading_level(text: str, line: dict, body: tuple, first_page: bool) -> int:
 
 
 def split_document(doc: dict) -> tuple[list[dict], list[dict]]:
-    """Документ → абзацы текста и страницы с таблицами (их модель смотрит картинкой).
+    """Документ → главы текста и страницы с таблицами (их модель смотрит картинкой).
     Абзац — текстовый блок PDF; блок без точки в конце продолжается в следующем (колонка, страница).
-    У абзаца — заголовок раздела статьи, под которым он стоит (Introduction, Results…)."""
+    Глава — абзацы под одним заголовком (Introduction, Results…; в книге — глава); см. _sections."""
     kinds = {p["page_no"]: p["kind"] for p in db.q("SELECT page_no, kind FROM pages WHERE doc_id=?", [doc["id"]])}
     pdf = pymupdf.open(pdf_path(doc))
     fonts = Counter()
@@ -245,18 +245,79 @@ def split_document(doc: dict) -> tuple[list[dict], list[dict]]:
                 marker = f"\n[[PAGE {no}]]\n" if no != cur["page_to"] else " "
                 cur.update(text=cur["text"] + marker + text, page_to=no)
             else:
-                cur = dict(page_from=no, page_to=no, text=text, heading=" › ".join(filter(None, (chapter, heading))))
+                cur = dict(page_from=no, page_to=no, text=text, chapter=chapter, heading=heading)
                 paragraphs.append(cur)
         if has_table:
             tables.append(dict(id=f"{doc['id']}_t{no}", page_from=no, page_to=no, kind="table"))
 
-    out = []
+    paragraphs = [p for p in paragraphs if len(p["text"]) >= SETTINGS.min_paragraph_chars]
+    return _sections(doc["id"], paragraphs), tables
+
+
+def _sections(doc_id: str, paragraphs: list[dict]) -> list[dict]:
+    """Абзацы → единицы извлечения (один запрос к модели).
+    Глава — подряд идущие абзацы под одним заголовком верхнего уровня; у статьи без заголовков — весь текст.
+    Глава больше section_max_chars режется на части: сначала по подразделам, а подраздел, который сам
+    больше предела, — по абзацам; абзац неделим. Соседние небольшие главы идут в один запрос, пока
+    помещаются в предел: так модель видит статью крупными кусками и не повторяет одно утверждение."""
+    limit = SETTINGS.section_max_chars
+    size = lambda paras: sum(len(p["text"]) for p in paras)  # noqa: E731
+    chapters: list[tuple[str, list[dict]]] = []
     for p in paragraphs:
-        if len(p["text"]) >= SETTINGS.min_paragraph_chars:
-            n = sum(1 for o in out if o["page_from"] == p["page_from"]) + 1
-            out.append(dict(p, id=f"{doc['id']}_p{p['page_from']}_{n}", kind="text",
-                            text=f"[[PAGE {p['page_from']}]]\n" + p["text"]))
-    return out, tables
+        title = p["chapter"] or p["heading"]
+        if not chapters or chapters[-1][0] != title:
+            chapters.append((title, []))
+        chapters[-1][1].append(p)
+
+    pieces = []  # (название, абзацы): глава или часть главы
+    for title, paras in chapters:
+        subs: list[list[dict]] = []
+        for p in paras:
+            if not subs or subs[-1][0]["heading"] != p["heading"]:
+                subs.append([])
+            subs[-1].append(p)
+        parts, cur = [], []
+        for sub in subs:
+            for piece in ([sub] if size(sub) <= limit else [[p] for p in sub]):
+                if cur and size(cur) + size(piece) > limit:
+                    parts.append(cur)
+                    cur = []
+                cur = cur + piece
+        parts.append(cur)
+        for k, part in enumerate(parts, start=1):
+            name = (title or "Текст без заголовка") + (f" (часть {k} из {len(parts)})" if len(parts) > 1 else "")
+            pieces.append((name, part))
+
+    units, cur = [], []
+    for piece in pieces:
+        if cur and sum(size(paras) for _, paras in cur) + size(piece[1]) > limit:
+            units.append(cur)
+            cur = []
+        cur.append(piece)
+    if cur:
+        units.append(cur)
+    return [_section(f"{doc_id}_s{i}", unit) for i, unit in enumerate(units, start=1)]
+
+
+def _section(sid: str, pieces: list[tuple[str, list[dict]]]) -> dict:
+    """Текст для модели: названия глав (если их несколько) и подразделов, абзацы [¶N], маркеры страниц."""
+    lines, page, n, meta = [], None, 0, []
+    for name, paras in pieces:
+        if len(pieces) > 1:
+            lines.append(f"## {name}")
+        sub = None
+        for p in paras:
+            if p["chapter"] and p["heading"] and p["heading"] != sub:
+                lines.append(f"### {p['heading']}")
+            sub = p["heading"]
+            if p["page_from"] != page:
+                lines.append(f"[[PAGE {p['page_from']}]]")
+            n += 1
+            lines.append(f"[¶{n}] {p['text']}")
+            page = p["page_to"]
+            meta.append(dict(page_from=p["page_from"], page_to=p["page_to"]))
+    return dict(id=sid, kind="text", heading=" · ".join(name for name, _ in pieces), text="\n".join(lines),
+                page_from=meta[0]["page_from"], page_to=max(m["page_to"] for m in meta), paragraphs=meta)
 
 
 def page_png(path: Path | str, page_no: int, zoom: float = 2.0) -> bytes:

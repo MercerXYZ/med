@@ -63,7 +63,7 @@ SPEC = {c[4]: c for cs in CLAIMS.values() for c in cs}
 FIRST: dict[str, str] = {}      # начало первой страницы → роль документа
 GROUP_KEY: dict[str, tuple] = {}  # формулировка группы → (вмешательство, направление, возраст)
 STATE = {"delay": 0.0, "calls": 0, "table_claim": False}
-FIRST_PARAGRAPH: dict[str, str] = {}  # id документа → текст его первого абзаца
+FIRST_PARAGRAPH: dict[str, str] = {}  # id документа → текст его первой главы
 
 
 def _json_after(prompt: str, marker: str):
@@ -96,9 +96,10 @@ def _first_paragraph(doc: dict) -> str:
 
 
 def a_extract(prompt):
-    """Все факты документа — в ответе на его первый абзац; цитаты — строки страниц документа."""
+    """Все факты документа — в ответе на его первую главу; цитаты — строки страниц документа.
+    Первое утверждение документа A повторяется с другой цитатой — код должен оставить один факт."""
     role = _role_by_title(prompt)
-    text = prompt.split("АБЗАЦ (маркеры [[PAGE N]] — номера страниц PDF):\n<<<\n", 1)[1][:-4]
+    text = prompt.split("ТЕКСТ (абзацы [¶N], маркеры [[PAGE N]] — номера страниц PDF):\n<<<\n", 1)[1][:-4]
     docs = [d for d in _docs_of(role) if _first_paragraph(d) == text] if role else []
     if not docs:
         return {"claims": []}
@@ -112,13 +113,16 @@ def a_extract(prompt):
     claims = []
     for k, (sec, subj, neg, age, stmt, _) in enumerate(CLAIMS[role]):
         page, quote = cands[(2 * k) % len(cands)]
-        c = dict(quote=quote, page=page, statement_ru=stmt, subject=subj, predicate="влияет на", object="исход",
+        c = dict(paragraph=1, quote=quote, page=page, statement_ru=stmt, subject=subj, predicate="влияет на", object="исход",
                  negation=neg, population="дети" if age == "children" else "взрослые пациенты", age_group=age,
                  conditions="", dose="", timing="", topic_relevance="direct", secondary_citation=False,
                  kr_section=sec)
         if not sec.startswith("1"):
             c["intervention_type"] = "diagnostic" if sec.startswith("2") else "therapeutic"
         claims.append(c)
+    if role == "A":
+        page, quote = cands[-1]
+        claims.append(dict(claims[0], quote=quote, page=page))
     return {"claims": claims}
 
 
@@ -281,6 +285,12 @@ def part_rules() -> None:
           and resolve.decide(["x"], ["y"], "3.1", facts, "numbers")[0] == "prefer_a")
 
 
+def part_repeats(pid: str) -> None:
+    stmt = CLAIMS["A"][0][4]
+    n = sum(db.effective(r).get("statement_ru") == stmt for r in db.q("SELECT * FROM cards WHERE project_id=?", [pid]))
+    check("повтор утверждения в статье — один факт", n == 1, n)
+
+
 def part_ontology() -> None:
     schema = json.loads((ROOT / "kr_recommendation.schema.json").read_text(encoding="utf-8"))
     defs = schema["$defs"]
@@ -310,12 +320,13 @@ def part_ontology() -> None:
                                                           "expert_additions", "quality_criterion"])}
     check("куски онтологии в промптах совпадают с kr_recommendation.schema.json",
           all(json.loads(getattr(P, k)) == v for k, v in parts.items()))
-    used = {"BIBLIO_SYSTEM": ["ONT_SOURCE"], "EXTRACT_SYSTEM": ["ONT_EVIDENCE", "ONT_SECTIONS"],
-            "TABLE_SYSTEM": ["ONT_EVIDENCE", "ONT_SECTIONS"], "JUDGE_SYSTEM": ["ONT_EVIDENCE"],
+    used = {"BIBLIO_SYSTEM": ["ONT_SOURCE"], "JUDGE_SYSTEM": ["ONT_EVIDENCE"],
             "SECTION_CHECK_SYSTEM": ["ONT_SECTIONS"], "GROUP_SYSTEM": ["ONT_CONSENSUS"],
             "GROUP_MERGE_SYSTEM": ["ONT_CONSENSUS"], "SYNTH_SYSTEM": ["ONT_THESIS"]}
     check("каждый этап получает в промпт свою часть онтологии",
           all(getattr(P, o) in getattr(P, k) for k, os_ in used.items() for o in os_))
+    check("извлечение получает онтологию целиком",
+          json.loads(P.ONT_FULL) == schema and P.ONT_FULL in P.EXTRACT_SYSTEM and P.ONT_FULL in P.TABLE_SYSTEM)
     meta = defs["kr_meta"]["properties"]
     check("перечисления совпадают с онтологией",
           P.STUDY_DESIGNS == defs["study_design_enum"]["enum"]
@@ -763,10 +774,11 @@ def part_tables() -> None:
     pid = projects.create_project("Переломы дистального отдела костей предплечья", "adults", ["S52.5"], "")["id"]
     doc = add_document(pid, PDFS[0])
     FIRST[db.q1("SELECT text FROM pages WHERE doc_id=? AND page_no=1", [doc["id"]])["text"][:150]] = "A"
-    paragraphs, tables = split_document(db.q1("SELECT * FROM documents WHERE id=?", [doc["id"]]))
-    check("документ делится на абзацы, таблицы отдельно", len(paragraphs) > 5 and tables
-          and all(p["kind"] == "text" and len(p["text"]) >= SETTINGS.min_paragraph_chars for p in paragraphs),
-          (len(paragraphs), tables))
+    sections, tables = split_document(db.q1("SELECT * FROM documents WHERE id=?", [doc["id"]]))
+    check("документ делится на главы с нумерованными абзацами, таблицы отдельно", sections and tables
+          and all(s["kind"] == "text" and s["text"].count("[¶") == len(s["paragraphs"]) >= 1
+                  and len(s["text"]) <= SETTINGS.section_max_chars + 400 for s in sections),
+          [(s["heading"], len(s["paragraphs"]), len(s["text"])) for s in sections])
     STATE["table_claim"], STATE["images"] = True, 0
     try:
         asyncio.run(pipeline.run_project(pid, stages=["extract", "verify"]))
@@ -779,13 +791,24 @@ def part_tables() -> None:
     check("факт из таблицы проверен: значение на странице, рецензент согласен",
           rows and rows[0]["status"] == "verified", rows and rows[0]["verification"]["issues"])
     doc2 = add_document(pid, PDFS[1])
-    paras = split_document(db.q1("SELECT * FROM documents WHERE id=?", [doc2["id"]]))[0]
-    heads = [p["heading"] for p in paras]
-    check("у абзаца — заголовок раздела статьи", {"PATIENTS", "RESULTS", "DISCUSSION"} <= set(heads)
-          and heads.index("PATIENTS") < heads.index("RESULTS") < heads.index("DISCUSSION"), sorted(set(heads)))
-    last = paras[-1]
-    check("заголовок раздела статьи — в промпте извлечения",
-          f"ЗАГОЛОВОК РАЗДЕЛА СТАТЬИ: {last['heading']}" in P.extract_prompt("тема", {}, last), last["heading"])
+    sections = split_document(db.q1("SELECT * FROM documents WHERE id=?", [doc2["id"]]))[0]
+    heads = " · ".join(s["heading"] for s in sections)
+    check("главы по заголовкам статьи, небольшие соседние — в одном запросе",
+          -1 < heads.find("PATIENTS") < heads.find("RESULTS") < heads.find("DISCUSSION")
+          and all(len(s["text"]) <= SETTINGS.section_max_chars + 400 for s in sections), heads)
+    last = sections[-1]
+    check("название главы — в промпте извлечения", f"ГЛАВА: {last['heading']}\n" in P.extract_prompt("тема", {}, last)
+          and "[¶1]" in P.extract_prompt("тема", {}, last), last["heading"])
+    old = SETTINGS.section_max_chars
+    SETTINGS.section_max_chars = 1500
+    try:
+        small = split_document(db.q1("SELECT * FROM documents WHERE id=?", [doc2["id"]]))[0]
+    finally:
+        SETTINGS.section_max_chars = old
+    names = " · ".join(s["heading"] for s in small)
+    check("большая глава режется на части по абзацам, с названием главы",
+          names.count("DISCUSSION (часть ") >= 2 and len(small) > len(sections)
+          and sum(len(s["paragraphs"]) for s in small) == sum(len(s["paragraphs"]) for s in sections), names)
 
 
 def no_disclaimers() -> None:
@@ -832,6 +855,7 @@ def main() -> int:
         part_ontology()
         part_rules()
         pid = part_pipeline()
+        part_repeats(pid)
         part_api(pid)
         part_regressions(pid)
         part_sections(pid)

@@ -45,7 +45,7 @@ def create_project(title: str, age_category: str, icd_codes: list[str], develope
 
 # ---------------------------------------------------------------- факты ---
 
-CARD_EDITABLE = {*P.CLAIM_PROPS, "expert_comment"}
+CARD_EDITABLE = {*P.CLAIM_PROPS, "expert_comment"} - {"paragraph"}
 
 
 def _check_card(fields: dict) -> None:

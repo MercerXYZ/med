@@ -1,4 +1,4 @@
-"""Описание источника и извлечение доказательств: из каждого абзаца текста и из таблиц по изображению страницы."""
+"""Описание источника и извлечение доказательств: из каждой главы текста и из таблиц по изображению страницы."""
 from __future__ import annotations
 
 import asyncio
@@ -6,10 +6,13 @@ import hashlib
 import re
 import time
 
+from rapidfuzz import fuzz
+
 from . import db, prompts as P
+from .config import SETTINGS
 from .llm import CallCtx, LLMError, call_json
 from .pdf_ingest import page_png, pdf_path, split_document
-from .textnorm import norm_hard, norm_soft
+from .textnorm import norm_hard, norm_soft, numbers
 
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>,;]+[^\s\"<>,;.)])", re.I)
 PMID_RE = re.compile(r"PMID:?\s*(\d{6,9})", re.I)
@@ -72,7 +75,7 @@ def _store_cards(project_id: str, doc_id: str, chunk_id: str, claims: list[dict]
 
 
 async def _extract_unit(project: dict, doc: dict, unit: dict, ctx: CallCtx) -> None:
-    """Один запрос: абзац текста или страница с таблицами (картинкой)."""
+    """Один запрос: глава текста (или её часть) или страница с таблицами (картинкой)."""
     db.upsert("chunks", dict(id=unit["id"], doc_id=doc["id"], page_from=unit["page_from"], page_to=unit["page_to"],
                              status="running", error=None, n_claims=0, updated_at=time.time()))
     biblio = doc.get("biblio") or {}
@@ -92,16 +95,49 @@ async def _extract_unit(project: dict, doc: dict, unit: dict, ctx: CallCtx) -> N
         if unit["kind"] == "table":
             # адрес ячейки вместо дословной цитаты
             c.update(quote=f"{c['table']}; {c['row']}; {c['column']}: {c['value']}", page=unit["page_from"])
-        elif not unit["page_from"] <= c["page"] <= unit["page_to"]:
-            c["page"] = unit["page_from"]  # точную страницу найдёт проверка цитаты
+        else:
+            # страница должна быть в пределах абзаца, из которого цитата; иначе её уточнит проверка цитаты
+            paras = unit["paragraphs"]
+            para = paras[c["paragraph"] - 1] if 1 <= c["paragraph"] <= len(paras) else unit
+            if not para["page_from"] <= c["page"] <= para["page_to"]:
+                c["page"] = para["page_from"]
     n = _store_cards(project["id"], doc["id"], unit["id"], claims, ctx.run_id)
     db.update("chunks", unit["id"], status="done", n_claims=n, updated_at=time.time())
 
 
+def _same_claim(a: dict, b: dict) -> bool:
+    """Одно утверждение: тот же раздел КР, субъект, отрицание и возраст, похожие формулировки,
+    числа одного факта входят в числа другого (у повтора в аннотации чисел обычно меньше)."""
+    key = lambda c: (c.get("kr_section"), norm_soft(c.get("subject") or ""), bool(c.get("negation")),  # noqa: E731
+                     c.get("age_group"))
+    if key(a) != key(b):
+        return False
+    na, nb = numbers(a.get("statement_ru") or ""), numbers(b.get("statement_ru") or "")
+    return (na <= nb or nb <= na) and fuzz.token_sort_ratio(
+        norm_soft(a.get("statement_ru") or ""), norm_soft(b.get("statement_ru") or "")) >= SETTINGS.repeat_threshold
+
+
+def drop_repeats(doc_id: str) -> int:
+    """Повторы одного утверждения в разных главах статьи (аннотация, результаты, обсуждение) — один факт.
+    Остаётся факт с большим числом чисел в цитате, потом с более длинной цитатой; удаляются только факты,
+    которых не касался эксперт. Правило без модели: на тех же данных результат всегда одинаковый."""
+    rows = db.q("SELECT id, auto, override, user_status FROM cards WHERE doc_id=?", [doc_id])
+    facts = sorted(((r["id"], db.effective(r), r["override"] is None and r["user_status"] is None) for r in rows),
+                   key=lambda f: (-len(numbers(f[1].get("quote") or "")), -len(f[1].get("quote") or ""), f[0]))
+    kept, dropped = [], 0
+    for fid, c, untouched in facts:
+        if untouched and any(_same_claim(c, k) for k in kept):
+            db.ex("DELETE FROM cards WHERE id=?", [fid])
+            dropped += 1
+        else:
+            kept.append(c)
+    return dropped
+
+
 async def extract_document(project: dict, doc: dict, ctx: CallCtx, only_failed: bool = False) -> None:
-    """Все абзацы и страницы с таблицами документа."""
-    paragraphs, tables = await asyncio.to_thread(split_document, doc)  # книга — минуты, сайт не должен ждать
-    units = paragraphs + tables
+    """Все главы и страницы с таблицами документа, затем удаление повторов."""
+    sections, tables = await asyncio.to_thread(split_document, doc)  # книга — минуты, сайт не должен ждать
+    units = sections + tables
     # фрагменты прежнего разбиения и их нетронутые экспертом факты удаляются
     current = {u["id"] for u in units}
     done = set()
@@ -113,6 +149,7 @@ async def extract_document(project: dict, doc: dict, ctx: CallCtx, only_failed: 
             done.add(old["id"])
     await asyncio.gather(*(_extract_unit(project, doc, u, ctx) for u in units
                            if not (only_failed and u["id"] in done)))
+    drop_repeats(doc["id"])
     # страница обработана, если ни один её абзац или таблица не упали
     db.ex("UPDATE pages SET status='done', reason='' WHERE doc_id=? AND kind='body'", [doc["id"]])
     for ch in db.q("SELECT page_from, page_to, error FROM chunks WHERE doc_id=? AND status='error'", [doc["id"]]):
